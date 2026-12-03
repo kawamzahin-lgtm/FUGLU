@@ -1,0 +1,87 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #0B1211;
+  --bg-surface: #121C1A;
+  --bg-surface-elevated: #172422;
+  --border-hairline: rgba(244, 239, 230, 0.11);
+  --border-accent: rgba(206, 139, 115, 0.38);
+  --text-primary: #F4EFE6;
+  --text-muted: #A9A297;
+  --accent-primary: #CE8B73;
+  --accent-hover: #DF9E87;
+  --accent-ink: #0B1211;
+}
+
+@layer base {
+  html {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    scroll-behavior: smooth;
+  }
+
+  body {
+    font-family: 'Hind Siliguri', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    letter-spacing: 0.01em;
+    overflow-x: hidden;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: 'Cormorant Garamond', 'Hind Siliguri', Georgia, serif;
+    text-wrap: balance;
+  }
+
+  .font-sans-ui {
+    font-family: 'Plus Jakarta Sans', 'Hind Siliguri', system-ui, sans-serif;
+  }
+
+  .font-mono-num {
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent-primary);
+    outline-offset: 2px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.atelier-hero-glow {
+  background-image:
+    radial-gradient(ellipse 65% 55% at 75% 28%, rgba(206, 139, 115, 0.09), transparent 70%),
+    radial-gradient(ellipse 50% 60% at 15% 80%, rgba(23, 36, 34, 0.55), transparent 70%);
+}
+
+.atelier-card-shadow {
+  box-shadow:
+    0 18px 40px -24px rgba(0, 0, 0, 0.72),
+    inset 0 1px 0 rgba(244, 239, 230, 0.06);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media print {
+  body {
+    background: #ffffff !important;
+    color: #111111 !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+}

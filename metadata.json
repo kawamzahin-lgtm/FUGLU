@@ -1,0 +1,6 @@
+{
+  "name": "Fuglu Collection",
+  "description": "Luxury dark boutique e-commerce store for Unstitched Dresses, Footwear, and Cosmetics with full-site CMS, Bangladesh payment flows, tracking hub, and configurable AI automation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
