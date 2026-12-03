@@ -60,10 +60,10 @@ export function AdminPaymentsSection({
 
   return (
     <form onSubmit={onSaveCms} className="space-y-6">
-      <div className="bg-[#121C1A] border border-[#CE8B73]/30 rounded-xl p-5 flex items-start gap-3">
+      <div className="atelier-panel border-[#CE8B73]/30 p-5 sm:p-6 flex items-start gap-3.5">
         <ShieldAlert className="w-5 h-5 text-[#CE8B73] shrink-0 mt-0.5" />
-        <div className="text-xs text-[#A9A297] leading-relaxed space-y-1">
-          <div className="font-semibold text-[#F4EFE6]">
+        <div className="text-xs text-[#A9A297] leading-relaxed space-y-1.5">
+          <div className="font-semibold text-sm text-[#F4EFE6]">
             {lang === 'bn'
               ? 'পেমেন্ট গেটওয়ে ও ম্যানুয়াল ভেরিফিকেশন নীতি'
               : 'Payment Gateway & Manual Verification Transparency'}
@@ -82,49 +82,60 @@ export function AdminPaymentsSection({
           return (
             <div
               key={key}
-              className="bg-[#121C1A] border border-[#F4EFE6]/12 rounded-xl p-5 space-y-4"
+              className={`atelier-panel p-5 sm:p-6 space-y-4 transition-colors ${
+                m.enabled ? 'border-[#CE8B73]/35' : ''
+              }`}
             >
-              <div className="flex items-center justify-between gap-3 border-b border-[#F4EFE6]/10 pb-3">
-                <div className="flex items-center gap-2.5">
+              <div className="flex items-center justify-between gap-3 border-b border-[#F4EFE6]/10 pb-3.5">
+                <div className="flex items-center gap-2.5 min-w-0">
                   {key === 'card' ? (
-                    <CreditCard className="w-4 h-4 text-[#CE8B73]" />
+                    <CreditCard className="w-4 h-4 text-[#CE8B73] shrink-0" />
                   ) : (
-                    <Wallet className="w-4 h-4 text-[#CE8B73]" />
+                    <Wallet className="w-4 h-4 text-[#CE8B73] shrink-0" />
                   )}
-                  <h3 className="font-display text-lg text-[#F4EFE6]">{label}</h3>
+                  <h3 className="font-display text-lg font-semibold text-[#F4EFE6] truncate">
+                    {label}
+                  </h3>
                 </div>
-                <label className="flex items-center gap-2 text-xs text-[#F4EFE6] cursor-pointer">
+                <label className="flex items-center gap-2 text-xs text-[#F4EFE6] cursor-pointer shrink-0 select-none">
                   <input
                     type="checkbox"
                     checked={m.enabled}
                     onChange={(e) => updateMethod(key, { enabled: e.target.checked })}
+                    className="accent-[#CE8B73]"
                   />
-                  <span>{m.enabled ? 'Enabled' : 'Disabled'}</span>
+                  <span className={m.enabled ? 'text-[#CE8B73] font-medium' : 'text-[#A9A297]'}>
+                    {m.enabled ? 'Enabled' : 'Disabled'}
+                  </span>
                 </label>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] text-[#A9A297] mb-1">Display Name (BN)</label>
+                  <label className="block text-[11px] text-[#A9A297] mb-1.5">
+                    Display Name (BN)
+                  </label>
                   <input
                     value={m.displayNameBn}
                     onChange={(e) => updateMethod(key, { displayNameBn: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
+                    className="atelier-input text-xs py-2"
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] text-[#A9A297] mb-1">Display Name (EN)</label>
+                  <label className="block text-[11px] text-[#A9A297] mb-1.5">
+                    Display Name (EN)
+                  </label>
                   <input
                     value={m.displayNameEn}
                     onChange={(e) => updateMethod(key, { displayNameEn: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
+                    className="atelier-input text-xs py-2"
                   />
                 </div>
               </div>
 
               {hasAccountNumber && (
                 <div>
-                  <label className="block text-[11px] text-[#A9A297] mb-1">
+                  <label className="block text-[11px] text-[#A9A297] mb-1.5">
                     {key === 'card'
                       ? 'Merchant Store / Gateway Identifier'
                       : `${key.toUpperCase()} Merchant / Personal Number`}
@@ -137,39 +148,41 @@ export function AdminPaymentsSection({
                         ? 'Enter SSLCommerz Store ID when ready'
                         : 'Enter verified 01XXXXXXXXX number'
                     }
-                    className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs font-mono-num text-[#F4EFE6]"
+                    className="atelier-input text-xs py-2 font-mono-num"
                   />
                 </div>
               )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] text-[#A9A297] mb-1">
+                  <label className="block text-[11px] text-[#A9A297] mb-1.5">
                     Checkout Instructions (BN)
                   </label>
                   <textarea
                     rows={2}
                     value={m.instructionsBn}
                     onChange={(e) => updateMethod(key, { instructionsBn: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
+                    className="atelier-input text-xs py-2"
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] text-[#A9A297] mb-1">
+                  <label className="block text-[11px] text-[#A9A297] mb-1.5">
                     Checkout Instructions (EN)
                   </label>
                   <textarea
                     rows={2}
                     value={m.instructionsEn}
                     onChange={(e) => updateMethod(key, { instructionsEn: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
+                    className="atelier-input text-xs py-2"
                   />
                 </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
                 <div>
-                  <label className="block text-[11px] text-[#A9A297] mb-1">Integration Mode</label>
+                  <label className="block text-[11px] text-[#A9A297] mb-1.5">
+                    Integration Mode
+                  </label>
                   <select
                     value={m.integrationMode}
                     onChange={(e) => {
@@ -179,28 +192,28 @@ export function AdminPaymentsSection({
                         apiConnectionStatus: mode === 'manual' ? 'manual_only' : 'not_configured',
                       });
                     }}
-                    className="w-full px-2.5 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
+                    className="atelier-input text-xs py-2"
                   >
                     <option value="manual">Manual Payment / COD</option>
                     <option value="merchant_api">Merchant API (External)</option>
                   </select>
                 </div>
                 <div>
-                  <label className="block text-[11px] text-[#A9A297] mb-1">Environment</label>
+                  <label className="block text-[11px] text-[#A9A297] mb-1.5">Environment</label>
                   <select
                     value={m.environmentMode}
                     onChange={(e) =>
                       updateMethod(key, { environmentMode: e.target.value as 'test' | 'live' })
                     }
-                    className="w-full px-2.5 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
+                    className="atelier-input text-xs py-2"
                   >
                     <option value="test">Test / Sandbox</option>
                     <option value="live">Live Production</option>
                   </select>
                 </div>
                 <div>
-                  <label className="block text-[11px] text-[#A9A297] mb-1">API Status</label>
-                  <div className="px-2.5 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/10 text-[11px] font-mono-num text-[#CE8B73]">
+                  <label className="block text-[11px] text-[#A9A297] mb-1.5">API Status</label>
+                  <div className="px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/10 text-[11px] font-mono-num text-[#CE8B73] truncate">
                     {m.apiConnectionStatus}
                   </div>
                 </div>
@@ -211,10 +224,7 @@ export function AdminPaymentsSection({
       </div>
 
       <div className="flex justify-end">
-        <button
-          type="submit"
-          className="px-6 py-3 rounded-lg bg-[#CE8B73] hover:bg-[#DF9E87] text-[#0B1211] font-semibold text-sm transition-colors"
-        >
+        <button type="submit" className="atelier-btn-primary px-6 py-3 text-sm">
           {lang === 'bn' ? 'পেমেন্ট সেটিংস সংরক্ষণ করুন' : 'Save Payment Configuration'}
         </button>
       </div>

@@ -39,7 +39,7 @@ import {
   type TrackingConfig,
   type TrackingEvent,
 } from '../lib/commerce';
-import { BrandLogoMark } from './MotionPrimitives';
+import { BrandLogoMark, SectionReveal } from './MotionPrimitives';
 import { AdminAgentSection } from './admin/AdminAgentSection';
 import { AdminPaymentsSection } from './admin/AdminPaymentsSection';
 
@@ -329,7 +329,9 @@ export function AdminPortal({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to update category');
       setCategories((prev) =>
-        prev.map((c) => (c.id === editingCat.id ? data.category : c)).sort((a, b) => a.sortOrder - b.sortOrder)
+        prev
+          .map((c) => (c.id === editingCat.id ? data.category : c))
+          .sort((a, b) => a.sortOrder - b.sortOrder)
       );
       setEditingCat(null);
       onStorefrontDataChanged();
@@ -382,7 +384,11 @@ export function AdminPortal({
     setProdPrice(p.priceBDT);
     setProdComparePrice(p.compareAtPriceBDT ? String(p.compareAtPriceBDT) : '');
     setProdSku(p.sku);
-    setProdImages(p.images && p.images.length > 0 ? [...p.images] : ['/src/assets/images/fuglu_dress_emerald_1796247328962.jpg']);
+    setProdImages(
+      p.images && p.images.length > 0
+        ? [...p.images]
+        : ['/src/assets/images/fuglu_dress_emerald_1796247328962.jpg']
+    );
     setProdVariants(
       p.variants && p.variants.length > 0
         ? p.variants.map((v) => ({ ...v, priceDeltaBDT: v.priceDeltaBDT || 0 }))
@@ -439,7 +445,9 @@ export function AdminPortal({
       }
       resetProductForm();
       onStorefrontDataChanged();
-      showNotice(lang === 'bn' ? 'প্রোডাক্ট সংরক্ষিত হয়েছে।' : 'Product saved with all variants & images.');
+      showNotice(
+        lang === 'bn' ? 'প্রোডাক্ট সংরক্ষিত হয়েছে।' : 'Product saved with all variants & images.'
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Error saving product');
     }
@@ -461,7 +469,8 @@ export function AdminPortal({
   // ---------- PROMO PAGES ----------
   async function handleCreatePromo(e: FormEvent) {
     e.preventDefault();
-    if (!adminToken || !newPromoTitleBn.trim() || !newPromoTitleEn.trim() || !newPromoProductId) return;
+    if (!adminToken || !newPromoTitleBn.trim() || !newPromoTitleEn.trim() || !newPromoProductId)
+      return;
     const res = await fetch('/api/admin/promo-pages', {
       method: 'POST',
       headers: authHeaders(),
@@ -534,7 +543,17 @@ export function AdminPortal({
   }
 
   function handleExportOrdersCsv() {
-    const headers = ['OrderNumber', 'CustomerName', 'Phone', 'City', 'PaymentMethod', 'PaymentVerification', 'Status', 'TotalBDT', 'CreatedAt'];
+    const headers = [
+      'OrderNumber',
+      'CustomerName',
+      'Phone',
+      'City',
+      'PaymentMethod',
+      'PaymentVerification',
+      'Status',
+      'TotalBDT',
+      'CreatedAt',
+    ];
     const rows = orders.map((o) => [
       o.orderNumber,
       `"${o.customerName.replace(/"/g, '""')}"`,
@@ -817,6 +836,11 @@ export function AdminPortal({
     [products]
   );
 
+  const pendingApprovalsCount = useMemo(
+    () => agentApprovals.filter((a) => a.status === 'pending').length,
+    [agentApprovals]
+  );
+
   // ---------- UNAUTHENTICATED ADMIN GATE ----------
   if (!adminToken) {
     const isFirstRunSetup = Boolean(
@@ -825,128 +849,178 @@ export function AdminPortal({
 
     return (
       <div className="max-w-md mx-auto px-6 py-16">
-        <div className="bg-[#121C1A] border border-[#CE8B73]/30 rounded-xl p-7 space-y-6">
-          <div className="space-y-1.5">
-            <div className="flex items-center gap-2 text-xs text-[#CE8B73] uppercase tracking-wider font-sans-ui">
-              <ShieldCheck className="w-4 h-4" />
-              <span>{lang === 'bn' ? 'সেপারেটেড অ্যাডমিন CMS' : 'Dedicated Admin CMS Gate'}</span>
-            </div>
-            <h1 className="font-display text-2xl font-semibold text-[#F4EFE6]">
-              {isFirstRunSetup
-                ? lang === 'bn'
-                  ? 'প্রথমবার অ্যাডমিন অ্যাকাউন্ট সেটআপ করুন'
-                  : 'Claim First-Run Admin Account'
-                : lang === 'bn'
-                  ? 'অ্যাডমিন CMS লগইন'
-                  : 'Admin CMS Sign In'}
-            </h1>
-            <p className="text-xs text-[#A9A297] leading-relaxed">
-              {isFirstRunSetup
-                ? lang === 'bn'
-                  ? 'ওয়েবসাইটের লোগো, ক্যাটাগরি, প্রোডাক্ট, পেমেন্ট ও AI নিয়ন্ত্রণের জন্য আপনার অ্যাডমিন অ্যাকাউন্ট সেট করুন।'
-                  : 'Create your private Admin CMS credentials to manage brand assets, categories, products, payments, and AI providers.'
-                : lang === 'bn'
-                  ? 'কাস্টমার লগইন থেকে সম্পূর্ণ আলাদা অ্যাডমিন সেশনে প্রবেশ করুন।'
-                  : 'Sign in with your administrator credentials to unlock full-site CMS controls.'}
-            </p>
-          </div>
-
-          {authError && (
-            <div className="p-3 rounded-lg bg-red-950/50 border border-red-400/30 text-xs text-red-200">
-              {authError}
-            </div>
-          )}
-
-          <form onSubmit={handleAdminAuth} className="space-y-4">
-            {isFirstRunSetup && (
-              <div>
-                <label className="block text-xs text-[#A9A297] mb-1" htmlFor="adm-name">
-                  Admin Name
-                </label>
-                <input
-                  id="adm-name"
-                  required
-                  value={authName}
-                  onChange={(e) => setAuthName(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-sm text-[#F4EFE6]"
-                />
+        <SectionReveal>
+          <div className="atelier-panel atelier-surface-glow border-[#CE8B73]/30 p-7 sm:p-8 space-y-6 atelier-card-shadow">
+            <div className="space-y-2">
+              <div className="flex items-center gap-2 text-[11px] text-[#CE8B73] uppercase tracking-[0.2em] font-sans-ui">
+                <ShieldCheck className="w-4 h-4" />
+                <span>{lang === 'bn' ? 'সেপারেটেড অ্যাডমিন CMS' : 'Dedicated Admin CMS Gate'}</span>
               </div>
-            )}
-
-            {(!authStatus?.usesEnvPasscode || authStatus?.hasAdminClaimed) && (
-              <div>
-                <label className="block text-xs text-[#A9A297] mb-1" htmlFor="adm-email">
-                  Admin Email
-                </label>
-                <input
-                  id="adm-email"
-                  type="email"
-                  required
-                  value={authEmail}
-                  onChange={(e) => setAuthEmail(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-sm text-[#F4EFE6]"
-                />
-              </div>
-            )}
-
-            <div>
-              <label className="block text-xs text-[#A9A297] mb-1" htmlFor="adm-pass">
-                {authStatus?.usesEnvPasscode && !authStatus?.hasAdminClaimed
-                  ? 'Admin Passcode'
-                  : 'Password (min 6 chars)'}
-              </label>
-              <input
-                id="adm-pass"
-                type="password"
-                required
-                minLength={6}
-                value={authPassword}
-                onChange={(e) => setAuthPassword(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-sm text-[#F4EFE6]"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={authLoading}
-              className="w-full py-3 rounded-lg bg-[#CE8B73] hover:bg-[#DF9E87] text-[#0B1211] font-semibold text-sm transition-colors disabled:opacity-50"
-            >
-              {authLoading
-                ? '...'
-                : isFirstRunSetup
+              <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[#F4EFE6]">
+                {isFirstRunSetup
                   ? lang === 'bn'
-                    ? 'অ্যাডমিন অ্যাকাউন্ট তৈরি করুন'
-                    : 'Claim Admin & Enter CMS'
+                    ? 'প্রথমবার অ্যাডমিন অ্যাকাউন্ট সেটআপ করুন'
+                    : 'Claim First-Run Admin Account'
                   : lang === 'bn'
-                    ? 'অ্যাডমিন প্যানেলে প্রবেশ করুন'
-                    : 'Enter Admin CMS'}
-            </button>
-          </form>
-        </div>
+                    ? 'অ্যাডমিন CMS লগইন'
+                    : 'Admin CMS Sign In'}
+              </h1>
+              <p className="text-xs text-[#A9A297] leading-relaxed">
+                {isFirstRunSetup
+                  ? lang === 'bn'
+                    ? 'ওয়েবসাইটের লোগো, ক্যাটাগরি, প্রোডাক্ট, পেমেন্ট ও AI নিয়ন্ত্রণের জন্য আপনার অ্যাডমিন অ্যাকাউন্ট সেট করুন।'
+                    : 'Create your private Admin CMS credentials to manage brand assets, categories, products, payments, and AI providers.'
+                  : lang === 'bn'
+                    ? 'কাস্টমার লগইন থেকে সম্পূর্ণ আলাদা অ্যাডমিন সেশনে প্রবেশ করুন।'
+                    : 'Sign in with your administrator credentials to unlock full-site CMS controls.'}
+              </p>
+            </div>
+
+            {authError && (
+              <div className="p-3.5 rounded-lg bg-red-950/50 border border-red-400/30 text-xs text-red-200">
+                {authError}
+              </div>
+            )}
+
+            <form onSubmit={handleAdminAuth} className="space-y-4">
+              {isFirstRunSetup && (
+                <div>
+                  <label className="block text-xs text-[#A9A297] mb-1.5" htmlFor="adm-name">
+                    Admin Name
+                  </label>
+                  <input
+                    id="adm-name"
+                    required
+                    value={authName}
+                    onChange={(e) => setAuthName(e.target.value)}
+                    className="atelier-input"
+                  />
+                </div>
+              )}
+
+              {(!authStatus?.usesEnvPasscode || authStatus?.hasAdminClaimed) && (
+                <div>
+                  <label className="block text-xs text-[#A9A297] mb-1.5" htmlFor="adm-email">
+                    Admin Email
+                  </label>
+                  <input
+                    id="adm-email"
+                    type="email"
+                    required
+                    value={authEmail}
+                    onChange={(e) => setAuthEmail(e.target.value)}
+                    className="atelier-input"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs text-[#A9A297] mb-1.5" htmlFor="adm-pass">
+                  {authStatus?.usesEnvPasscode && !authStatus?.hasAdminClaimed
+                    ? 'Admin Passcode'
+                    : 'Password (min 6 chars)'}
+                </label>
+                <input
+                  id="adm-pass"
+                  type="password"
+                  required
+                  minLength={6}
+                  value={authPassword}
+                  onChange={(e) => setAuthPassword(e.target.value)}
+                  className="atelier-input"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={authLoading}
+                className="atelier-btn-primary w-full py-3 text-sm disabled:opacity-50"
+              >
+                {authLoading
+                  ? '...'
+                  : isFirstRunSetup
+                    ? lang === 'bn'
+                      ? 'অ্যাডমিন অ্যাকাউন্ট তৈরি করুন'
+                      : 'Claim Admin & Enter CMS'
+                    : lang === 'bn'
+                      ? 'অ্যাডমিন প্যানেলে প্রবেশ করুন'
+                      : 'Enter Admin CMS'}
+              </button>
+            </form>
+          </div>
+        </SectionReveal>
       </div>
     );
   }
 
   const totalRevenue = orders.reduce((s, o) => s + o.totalBDT, 0);
 
+  const tabs: {
+    id: AdminTab;
+    label: string;
+    icon: typeof LayoutDashboard;
+    count?: number;
+  }[] = [
+    {
+      id: 'orders',
+      label: lang === 'bn' ? 'অর্ডার, ক্রেতা ও ইনবক্স' : 'Orders & Inbox',
+      icon: LayoutDashboard,
+      count: orders.length,
+    },
+    {
+      id: 'cms',
+      label: lang === 'bn' ? 'সাইট ও লোগো CMS' : 'Site, Logo & FAQ',
+      icon: Settings,
+    },
+    {
+      id: 'catalog',
+      label: lang === 'bn' ? 'ক্যাটাগরি ও প্রোডাক্ট' : 'Categories & Products',
+      icon: Package,
+      count: products.length,
+    },
+    {
+      id: 'promo',
+      label: lang === 'bn' ? 'প্রমো ফানেল' : 'Promo Funnels',
+      icon: Sparkles,
+      count: promoPages.length,
+    },
+    {
+      id: 'payments',
+      label: lang === 'bn' ? 'পেমেন্ট গেটওয়ে' : 'Payment Config',
+      icon: CreditCard,
+    },
+    {
+      id: 'tracking',
+      label: lang === 'bn' ? 'পিক্সেল ও ট্র্যাকিং' : 'Meta / GTM / TikTok',
+      icon: Activity,
+    },
+    {
+      id: 'ai',
+      label: lang === 'bn' ? 'AI ও এজেন্ট স্টুডিও' : 'AI & Agents',
+      icon: Bot,
+      count: pendingApprovalsCount > 0 ? pendingApprovalsCount : undefined,
+    },
+  ];
+
   return (
-    <div className="max-w-7xl mx-auto px-6 py-8 space-y-6">
-      {/* Top Admin Header */}
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6">
+      {/* Top Admin Studio Header */}
       <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-[#F4EFE6]/12">
-        <div>
-          <div className="text-xs text-[#CE8B73] tracking-wide font-sans-ui">
+        <div className="space-y-1">
+          <div className="text-[11px] uppercase tracking-[0.2em] text-[#CE8B73] font-sans-ui">
             Fuglu Collection · Independent Full-Site CMS & Operations
           </div>
           <h1 className="font-display text-2xl md:text-3xl font-semibold text-[#F4EFE6]">
-            {lang === 'bn' ? 'অ্যাডমিন কন্ট্রোল সেন্টার' : 'Atelier Admin Studio'} ({adminName})
+            {lang === 'bn' ? 'অ্যাডমিন কন্ট্রোল সেন্টার' : 'Atelier Admin Studio'}{' '}
+            <span className="text-[#A9A297] font-normal text-lg md:text-xl">({adminName})</span>
           </h1>
         </div>
         <button
           type="button"
           onClick={handleLogoutClick}
-          className="px-4 py-2 rounded-lg border border-[#F4EFE6]/15 text-xs text-[#F4EFE6] hover:border-[#CE8B73] flex items-center gap-2"
+          className="atelier-btn-secondary px-4 py-2 text-xs flex items-center gap-2"
         >
-          <LogOut className="w-3.5 h-3.5" />
+          <LogOut className="w-3.5 h-3.5 text-[#CE8B73]" />
           <span>{lang === 'bn' ? 'অ্যাডমিন লগআউট' : 'Sign Out Admin'}</span>
         </button>
       </div>
@@ -962,19 +1036,9 @@ export function AdminPortal({
         </div>
       )}
 
-      {/* Navigation Tabs */}
-      <div className="flex flex-wrap gap-2 border-b border-[#F4EFE6]/10 pb-3">
-        {(
-          [
-            { id: 'orders', label: lang === 'bn' ? 'অর্ডার, ক্রেতা ও ইনবক্স' : 'Orders & Inbox', icon: LayoutDashboard },
-            { id: 'cms', label: lang === 'bn' ? 'সাইট ও লোগো CMS' : 'Site, Logo & FAQ', icon: Settings },
-            { id: 'catalog', label: lang === 'bn' ? 'ক্যাটাগরি ও প্রোডাক্ট' : 'Categories & Products', icon: Package },
-            { id: 'promo', label: lang === 'bn' ? 'প্রমো ফানেল' : 'Promo Funnels', icon: Sparkles },
-            { id: 'payments', label: lang === 'bn' ? 'পেমেন্ট গেটওয়ে' : 'Payment Config', icon: CreditCard },
-            { id: 'tracking', label: lang === 'bn' ? 'পিক্সেল ও ট্র্যাকিং' : 'Meta / GTM / TikTok', icon: Activity },
-            { id: 'ai', label: lang === 'bn' ? 'AI ও এজেন্ট স্টুডিও' : 'AI & Agents', icon: Bot },
-          ] as const
-        ).map((tab) => {
+      {/* Mobile & Tablet Horizontal Scrollable Tabs */}
+      <div className="lg:hidden flex overflow-x-auto gap-2 pb-2 border-b border-[#F4EFE6]/10">
+        {tabs.map((tab) => {
           const Icon = tab.icon;
           const active = activeTab === tab.id;
           return (
@@ -982,7 +1046,7 @@ export function AdminPortal({
               key={tab.id}
               type="button"
               onClick={() => setActiveTab(tab.id)}
-              className={`px-3.5 py-2 rounded-lg text-xs font-medium flex items-center gap-2 border whitespace-nowrap ${
+              className={`px-3.5 py-2.5 rounded-lg text-xs font-medium flex items-center gap-2 border whitespace-nowrap transition-colors shrink-0 ${
                 active
                   ? 'bg-[#CE8B73] border-[#CE8B73] text-[#0B1211] font-semibold'
                   : 'bg-[#121C1A] border-[#F4EFE6]/10 text-[#A9A297] hover:text-[#F4EFE6]'
@@ -990,1479 +1054,1673 @@ export function AdminPortal({
             >
               <Icon className="w-3.5 h-3.5" />
               <span>{tab.label}</span>
+              {typeof tab.count === 'number' && (
+                <span
+                  className={`font-mono-num text-[10px] ${
+                    active ? 'text-[#0B1211]/80' : 'text-[#CE8B73]'
+                  }`}
+                >
+                  {tab.count}
+                </span>
+              )}
             </button>
           );
         })}
       </div>
 
-      {loadingDash ? (
-        <div className="py-16 text-center text-sm text-[#A9A297]">Loading Admin CMS...</div>
-      ) : (
-        <>
-          {/* TAB 1: ORDERS, REPORTS, CUSTOMERS & INQUIRIES */}
-          {activeTab === 'orders' && (
-            <div className="space-y-8">
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-                <div className="p-5 rounded-xl bg-[#121C1A] border border-[#F4EFE6]/10">
-                  <div className="text-xs text-[#A9A297]">Total Sales</div>
-                  <div className="font-mono-num text-2xl font-semibold text-[#CE8B73] mt-1">
-                    {formatBDT(totalRevenue, lang)}
-                  </div>
-                </div>
-                <div className="p-5 rounded-xl bg-[#121C1A] border border-[#F4EFE6]/10">
-                  <div className="text-xs text-[#A9A297]">Total Orders</div>
-                  <div className="font-mono-num text-2xl font-semibold text-[#F4EFE6] mt-1">
-                    {orders.length}
-                  </div>
-                </div>
-                <div className="p-5 rounded-xl bg-[#121C1A] border border-[#F4EFE6]/10">
-                  <div className="text-xs text-[#A9A297]">Active Products / Low Stock</div>
-                  <div className="font-mono-num text-2xl font-semibold text-[#F4EFE6] mt-1">
-                    {products.length}{' '}
-                    <span className="text-sm text-amber-300">({lowStockCount} low)</span>
-                  </div>
-                </div>
-                <div className="p-5 rounded-xl bg-[#121C1A] border border-[#F4EFE6]/10">
-                  <div className="text-xs text-[#A9A297]">Customers / Inquiries</div>
-                  <div className="font-mono-num text-2xl font-semibold text-[#F4EFE6] mt-1">
-                    {customers.length} / {contactInquiries.length}
-                  </div>
-                </div>
-              </div>
+      {/* Desktop SaaS Layout: Sticky Sidebar + Main Workspace */}
+      <div className="grid grid-cols-1 lg:grid-cols-[248px_1fr] gap-7 items-start">
+        <aside className="hidden lg:block sticky top-24 space-y-4">
+          <nav
+            aria-label="Admin workspace navigation"
+            className="atelier-panel p-2.5 space-y-1"
+          >
+            {tabs.map((tab) => {
+              const Icon = tab.icon;
+              const active = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`w-full px-3.5 py-2.5 rounded-lg text-xs font-medium flex items-center justify-between gap-2 border transition-colors text-left ${
+                    active
+                      ? 'bg-[#CE8B73]/15 border-[#CE8B73]/45 text-[#F4EFE6] font-semibold'
+                      : 'border-transparent text-[#A9A297] hover:text-[#F4EFE6] hover:bg-[#172422]/60'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Icon
+                      className={`w-4 h-4 shrink-0 ${
+                        active ? 'text-[#CE8B73]' : 'text-[#A9A297]'
+                      }`}
+                    />
+                    <span className="truncate">{tab.label}</span>
+                  </span>
+                  {typeof tab.count === 'number' && (
+                    <span className="font-mono-num text-[11px] text-[#CE8B73] shrink-0">
+                      {tab.count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
 
-              {/* Orders Header + CSV Export */}
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <h2 className="font-display text-xl text-[#F4EFE6]">Order Fulfillment Queue</h2>
-                  <button
-                    type="button"
-                    onClick={handleExportOrdersCsv}
-                    className="px-3.5 py-2 rounded-lg border border-[#F4EFE6]/15 hover:border-[#CE8B73] text-xs text-[#F4EFE6] inline-flex items-center gap-2"
-                  >
-                    <Download className="w-3.5 h-3.5 text-[#CE8B73]" />
-                    <span>Export Orders CSV</span>
-                  </button>
-                </div>
+          {/* Compact Store Snapshot */}
+          <div className="atelier-panel p-4 space-y-2.5 text-xs">
+            <div className="text-[10px] uppercase tracking-[0.18em] text-[#CE8B73] font-sans-ui">
+              Live Snapshot
+            </div>
+            <div className="flex justify-between text-[#A9A297]">
+              <span>Orders</span>
+              <span className="font-mono-num text-[#F4EFE6]">{orders.length}</span>
+            </div>
+            <div className="flex justify-between text-[#A9A297]">
+              <span>Low Stock (&le;5)</span>
+              <span className="font-mono-num text-amber-300">{lowStockCount}</span>
+            </div>
+            <div className="flex justify-between text-[#A9A297]">
+              <span>Inquiries</span>
+              <span className="font-mono-num text-[#F4EFE6]">{contactInquiries.length}</span>
+            </div>
+          </div>
+        </aside>
 
-                <div className="bg-[#121C1A] border border-[#F4EFE6]/12 rounded-xl overflow-x-auto">
-                  <table className="w-full text-sm">
-                    <thead className="bg-[#0B1211] text-xs text-[#A9A297] border-b border-[#F4EFE6]/10">
-                      <tr>
-                        <th className="text-left px-4 py-3">Order #</th>
-                        <th className="text-left px-4 py-3">Customer</th>
-                        <th className="text-left px-4 py-3">Payment & Verification</th>
-                        <th className="text-right px-4 py-3">Total</th>
-                        <th className="text-left px-4 py-3">Order Status</th>
-                        <th className="text-right px-4 py-3">Invoice</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#F4EFE6]/10">
-                      {orders.map((ord) => (
-                        <tr key={ord.id} className="hover:bg-[#0B1211]/40">
-                          <td className="px-4 py-3 font-mono-num text-[#CE8B73]">{ord.orderNumber}</td>
-                          <td className="px-4 py-3">
-                            <div className="text-[#F4EFE6]">{ord.customerName}</div>
-                            <div className="text-xs text-[#A9A297] font-mono-num">
-                              {ord.customerPhone} · {ord.city}
-                            </div>
-                          </td>
-                          <td className="px-4 py-3 text-xs space-y-1">
-                            <div className="uppercase text-[#F4EFE6]">
-                              {ord.paymentMethod}
-                              {ord.paymentReference ? ` · ${ord.paymentReference}` : ''}
-                            </div>
-                            <select
-                              aria-label={`Payment verification for ${ord.orderNumber}`}
-                              value={ord.paymentVerificationStatus || 'pending_cod'}
-                              onChange={(e) =>
-                                handleOrderUpdate(ord.id, {
-                                  paymentVerificationStatus: e.target
-                                    .value as PaymentVerificationStatus,
-                                })
-                              }
-                              className="px-2 py-1 rounded bg-[#0B1211] border border-[#F4EFE6]/15 text-[11px] text-[#A9A297]"
-                            >
-                              <option value="pending_cod">COD Upon Delivery</option>
-                              <option value="manual_unverified">Manual Unverified</option>
-                              <option value="gateway_not_integrated">Gateway Not Integrated</option>
-                              <option value="verified">Verified Paid</option>
-                            </select>
-                          </td>
-                          <td className="px-4 py-3 text-right font-mono-num text-[#F4EFE6]">
-                            {formatBDT(ord.totalBDT, lang)}
-                          </td>
-                          <td className="px-4 py-3">
-                            <select
-                              aria-label={`Order status for ${ord.orderNumber}`}
-                              value={ord.status}
-                              onChange={(e) =>
-                                handleOrderUpdate(ord.id, {
-                                  status: e.target.value as OrderStatus,
-                                })
-                              }
-                              className="px-2.5 py-1.5 rounded-md bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
-                            >
-                              <option value="pending">Pending</option>
-                              <option value="confirmed">Confirmed</option>
-                              <option value="shipped">Shipped</option>
-                              <option value="delivered">Delivered</option>
-                              <option value="cancelled">Cancelled</option>
-                            </select>
-                          </td>
-                          <td className="px-4 py-3 text-right">
-                            <button
-                              type="button"
-                              onClick={() => setInspectOrder(ord)}
-                              className="px-3 py-1.5 rounded-md border border-[#F4EFE6]/15 text-xs text-[#F4EFE6] hover:border-[#CE8B73] inline-flex items-center gap-1.5"
-                            >
-                              <Printer className="w-3.5 h-3.5 text-[#CE8B73]" />
-                              <span>Invoice</span>
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-
-              {inspectOrder && (
-                <div className="bg-[#0B1211] border border-[#CE8B73]/35 rounded-xl p-6 space-y-4">
-                  <div className="flex items-center justify-between">
-                    <h3 className="font-display text-xl text-[#F4EFE6]">
-                      Invoice · {inspectOrder.orderNumber}
-                    </h3>
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() => window.print()}
-                        className="px-3 py-1.5 rounded-md bg-[#CE8B73] text-[#0B1211] text-xs font-semibold"
-                      >
-                        Print
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setInspectOrder(null)}
-                        className="px-3 py-1.5 rounded-md border border-[#F4EFE6]/15 text-xs text-[#A9A297]"
-                      >
-                        Close
-                      </button>
+        <div className="min-w-0 space-y-8">
+          {loadingDash ? (
+            <div className="py-16 text-center text-sm text-[#A9A297] atelier-panel">
+              Loading Admin CMS...
+            </div>
+          ) : (
+            <>
+              {/* TAB 1: ORDERS, REPORTS, CUSTOMERS & INQUIRIES */}
+              {activeTab === 'orders' && (
+                <div className="space-y-8">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+                    <div className="atelier-panel p-5 space-y-1.5">
+                      <div className="text-[11px] uppercase tracking-wider text-[#A9A297]">
+                        Total Sales
+                      </div>
+                      <div className="font-mono-num text-2xl font-semibold text-[#CE8B73]">
+                        {formatBDT(totalRevenue, lang)}
+                      </div>
+                    </div>
+                    <div className="atelier-panel p-5 space-y-1.5">
+                      <div className="text-[11px] uppercase tracking-wider text-[#A9A297]">
+                        Total Orders
+                      </div>
+                      <div className="font-mono-num text-2xl font-semibold text-[#F4EFE6]">
+                        {orders.length}
+                      </div>
+                    </div>
+                    <div className="atelier-panel p-5 space-y-1.5">
+                      <div className="text-[11px] uppercase tracking-wider text-[#A9A297]">
+                        Active Products / Low Stock
+                      </div>
+                      <div className="font-mono-num text-2xl font-semibold text-[#F4EFE6]">
+                        {products.length}{' '}
+                        <span className="text-sm text-amber-300">({lowStockCount} low)</span>
+                      </div>
+                    </div>
+                    <div className="atelier-panel p-5 space-y-1.5">
+                      <div className="text-[11px] uppercase tracking-wider text-[#A9A297]">
+                        Customers / Inquiries
+                      </div>
+                      <div className="font-mono-num text-2xl font-semibold text-[#F4EFE6]">
+                        {customers.length} / {contactInquiries.length}
+                      </div>
                     </div>
                   </div>
-                  <div className="text-xs text-[#A9A297]">
-                    {inspectOrder.customerName} · {inspectOrder.customerPhone} ·{' '}
-                    {inspectOrder.address}, {inspectOrder.city}
+
+                  {/* Orders Header + CSV Export */}
+                  <div className="space-y-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <h2 className="font-display text-2xl font-semibold text-[#F4EFE6]">
+                        Order Fulfillment Queue
+                      </h2>
+                      <button
+                        type="button"
+                        onClick={handleExportOrdersCsv}
+                        className="atelier-btn-secondary px-3.5 py-2 text-xs inline-flex items-center gap-2"
+                      >
+                        <Download className="w-3.5 h-3.5 text-[#CE8B73]" />
+                        <span>Export Orders CSV</span>
+                      </button>
+                    </div>
+
+                    <div className="atelier-panel overflow-x-auto">
+                      <table className="w-full text-sm">
+                        <thead className="bg-[#0B1211] text-[11px] uppercase tracking-wider text-[#A9A297] border-b border-[#F4EFE6]/10">
+                          <tr>
+                            <th className="text-left px-4 py-3.5">Order #</th>
+                            <th className="text-left px-4 py-3.5">Customer</th>
+                            <th className="text-left px-4 py-3.5">Payment & Verification</th>
+                            <th className="text-right px-4 py-3.5">Total</th>
+                            <th className="text-left px-4 py-3.5">Order Status</th>
+                            <th className="text-right px-4 py-3.5">Invoice</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#F4EFE6]/10">
+                          {orders.map((ord) => (
+                            <tr key={ord.id} className="hover:bg-[#0B1211]/45 transition-colors">
+                              <td className="px-4 py-3.5 font-mono-num text-[#CE8B73] whitespace-nowrap">
+                                {ord.orderNumber}
+                              </td>
+                              <td className="px-4 py-3.5">
+                                <div className="text-[#F4EFE6] font-medium">{ord.customerName}</div>
+                                <div className="text-xs text-[#A9A297] font-mono-num">
+                                  {ord.customerPhone} · {ord.city}
+                                </div>
+                              </td>
+                              <td className="px-4 py-3.5 text-xs space-y-1.5">
+                                <div className="uppercase text-[#F4EFE6] font-mono-num">
+                                  {ord.paymentMethod}
+                                  {ord.paymentReference ? ` · ${ord.paymentReference}` : ''}
+                                </div>
+                                <select
+                                  aria-label={`Payment verification for ${ord.orderNumber}`}
+                                  value={ord.paymentVerificationStatus || 'pending_cod'}
+                                  onChange={(e) =>
+                                    handleOrderUpdate(ord.id, {
+                                      paymentVerificationStatus: e.target
+                                        .value as PaymentVerificationStatus,
+                                    })
+                                  }
+                                  className="px-2.5 py-1 rounded bg-[#0B1211] border border-[#F4EFE6]/15 text-[11px] text-[#A9A297] focus:outline-none focus:border-[#CE8B73]"
+                                >
+                                  <option value="pending_cod">COD Upon Delivery</option>
+                                  <option value="manual_unverified">Manual Unverified</option>
+                                  <option value="gateway_not_integrated">
+                                    Gateway Not Integrated
+                                  </option>
+                                  <option value="verified">Verified Paid</option>
+                                </select>
+                              </td>
+                              <td className="px-4 py-3.5 text-right font-mono-num font-medium text-[#F4EFE6] whitespace-nowrap">
+                                {formatBDT(ord.totalBDT, lang)}
+                              </td>
+                              <td className="px-4 py-3.5">
+                                <select
+                                  aria-label={`Order status for ${ord.orderNumber}`}
+                                  value={ord.status}
+                                  onChange={(e) =>
+                                    handleOrderUpdate(ord.id, {
+                                      status: e.target.value as OrderStatus,
+                                    })
+                                  }
+                                  className="px-2.5 py-1.5 rounded-md bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6] focus:outline-none focus:border-[#CE8B73]"
+                                >
+                                  <option value="pending">Pending</option>
+                                  <option value="confirmed">Confirmed</option>
+                                  <option value="shipped">Shipped</option>
+                                  <option value="delivered">Delivered</option>
+                                  <option value="cancelled">Cancelled</option>
+                                </select>
+                              </td>
+                              <td className="px-4 py-3.5 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => setInspectOrder(ord)}
+                                  className="atelier-btn-secondary px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
+                                >
+                                  <Printer className="w-3.5 h-3.5 text-[#CE8B73]" />
+                                  <span>Invoice</span>
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
-                  <div className="divide-y divide-[#F4EFE6]/10 text-xs">
-                    {inspectOrder.items.map((it, i) => (
-                      <div key={i} className="py-2 flex justify-between">
-                        <span>
-                          {it.titleEn} ({it.variantLabel}) × {it.quantity}
-                        </span>
-                        <span className="font-mono-num">
-                          {formatBDT(it.unitPriceBDT * it.quantity, lang)}
-                        </span>
+
+                  {inspectOrder && (
+                    <div className="bg-[#0B1211] border border-[#CE8B73]/35 rounded-xl p-6 space-y-4 atelier-card-shadow">
+                      <div className="flex items-center justify-between border-b border-[#F4EFE6]/10 pb-3">
+                        <h3 className="font-display text-xl text-[#F4EFE6]">
+                          Invoice · <span className="font-mono-num">{inspectOrder.orderNumber}</span>
+                        </h3>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => window.print()}
+                            className="atelier-btn-primary px-3.5 py-1.5 text-xs"
+                          >
+                            Print
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setInspectOrder(null)}
+                            className="atelier-btn-secondary px-3.5 py-1.5 text-xs"
+                          >
+                            Close
+                          </button>
+                        </div>
                       </div>
-                    ))}
-                  </div>
-                  <div className="text-right font-mono-num text-sm text-[#CE8B73]">
-                    Total: {formatBDT(inspectOrder.totalBDT, lang)} (Delivery:{' '}
-                    {formatBDT(inspectOrder.deliveryFeeBDT, lang)})
+                      <div className="text-xs text-[#A9A297]">
+                        {inspectOrder.customerName} · {inspectOrder.customerPhone} ·{' '}
+                        {inspectOrder.address}, {inspectOrder.city}
+                      </div>
+                      <div className="divide-y divide-[#F4EFE6]/10 text-xs">
+                        {inspectOrder.items.map((it, i) => (
+                          <div key={i} className="py-2.5 flex justify-between">
+                            <span className="text-[#F4EFE6]">
+                              {it.titleEn} ({it.variantLabel}) × {it.quantity}
+                            </span>
+                            <span className="font-mono-num text-[#F4EFE6]">
+                              {formatBDT(it.unitPriceBDT * it.quantity, lang)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="text-right font-mono-num text-sm font-semibold text-[#CE8B73] pt-2 border-t border-[#F4EFE6]/10">
+                        Total: {formatBDT(inspectOrder.totalBDT, lang)} (Delivery:{' '}
+                        {formatBDT(inspectOrder.deliveryFeeBDT, lang)})
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Customer Directory + Contact Inquiries */}
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                    <div className="atelier-panel p-6 space-y-4">
+                      <h3 className="font-display text-xl font-semibold text-[#F4EFE6]">
+                        Registered Customers ({customers.length})
+                      </h3>
+                      {customers.length === 0 ? (
+                        <p className="text-xs text-[#A9A297]">
+                          No customer accounts registered yet.
+                        </p>
+                      ) : (
+                        <div className="divide-y divide-[#F4EFE6]/10 text-xs max-h-72 overflow-y-auto pr-1">
+                          {customers.map((c) => (
+                            <div key={c.id} className="py-3 flex justify-between gap-3">
+                              <div>
+                                <div className="text-[#F4EFE6] font-medium">{c.name}</div>
+                                <div className="text-[#A9A297]">{c.email}</div>
+                              </div>
+                              <div className="text-right font-mono-num text-[#A9A297]">
+                                <div>{c.phone || '—'}</div>
+                                <div>{c.defaultCity || '—'}</div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="atelier-panel p-6 space-y-4">
+                      <h3 className="font-display text-xl font-semibold text-[#F4EFE6]">
+                        Customer Contact Inbox ({contactInquiries.length})
+                      </h3>
+                      {contactInquiries.length === 0 ? (
+                        <p className="text-xs text-[#A9A297]">
+                          Messages submitted on the Contact page appear here.
+                        </p>
+                      ) : (
+                        <div className="divide-y divide-[#F4EFE6]/10 text-xs max-h-72 overflow-y-auto pr-1">
+                          {contactInquiries.map((inq) => (
+                            <div key={inq.id} className="py-3 space-y-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[#F4EFE6] font-medium">
+                                  {inq.name}{' '}
+                                  <span className="text-[#CE8B73]">
+                                    ({inq.contact || 'No contact'})
+                                  </span>
+                                </span>
+                                <select
+                                  aria-label={`Inquiry status for ${inq.name}`}
+                                  value={inq.status}
+                                  onChange={(e) =>
+                                    handleInquiryStatus(
+                                      inq.id,
+                                      e.target.value as ContactInquiry['status']
+                                    )
+                                  }
+                                  className="px-2 py-1 rounded bg-[#0B1211] border border-[#F4EFE6]/15 text-[11px] text-[#F4EFE6] focus:outline-none focus:border-[#CE8B73]"
+                                >
+                                  <option value="new">New</option>
+                                  <option value="reviewed">Reviewed</option>
+                                  <option value="resolved">Resolved</option>
+                                </select>
+                              </div>
+                              <p className="text-[#A9A297] leading-relaxed">{inq.message}</p>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
               )}
 
-              {/* Customer Directory + Contact Inquiries */}
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                <div className="bg-[#121C1A] border border-[#F4EFE6]/12 rounded-xl p-6 space-y-4">
-                  <h3 className="font-display text-xl text-[#F4EFE6]">
-                    Registered Customers ({customers.length})
-                  </h3>
-                  {customers.length === 0 ? (
-                    <p className="text-xs text-[#A9A297]">No customer accounts registered yet.</p>
-                  ) : (
-                    <div className="divide-y divide-[#F4EFE6]/10 text-xs max-h-72 overflow-y-auto">
-                      {customers.map((c) => (
-                        <div key={c.id} className="py-3 flex justify-between gap-3">
-                          <div>
-                            <div className="text-[#F4EFE6] font-medium">{c.name}</div>
-                            <div className="text-[#A9A297]">{c.email}</div>
-                          </div>
-                          <div className="text-right font-mono-num text-[#A9A297]">
-                            <div>{c.phone || '—'}</div>
-                            <div>{c.defaultCity || '—'}</div>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                <div className="bg-[#121C1A] border border-[#F4EFE6]/12 rounded-xl p-6 space-y-4">
-                  <h3 className="font-display text-xl text-[#F4EFE6]">
-                    Customer Contact Inbox ({contactInquiries.length})
-                  </h3>
-                  {contactInquiries.length === 0 ? (
-                    <p className="text-xs text-[#A9A297]">
-                      Messages submitted on the Contact page appear here.
-                    </p>
-                  ) : (
-                    <div className="divide-y divide-[#F4EFE6]/10 text-xs max-h-72 overflow-y-auto">
-                      {contactInquiries.map((inq) => (
-                        <div key={inq.id} className="py-3 space-y-1.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[#F4EFE6] font-medium">
-                              {inq.name} <span className="text-[#CE8B73]">({inq.contact || 'No contact'})</span>
-                            </span>
-                            <select
-                              aria-label={`Inquiry status for ${inq.name}`}
-                              value={inq.status}
-                              onChange={(e) =>
-                                handleInquiryStatus(
-                                  inq.id,
-                                  e.target.value as ContactInquiry['status']
-                                )
-                              }
-                              className="px-2 py-1 rounded bg-[#0B1211] border border-[#F4EFE6]/15 text-[11px] text-[#F4EFE6]"
-                            >
-                              <option value="new">New</option>
-                              <option value="reviewed">Reviewed</option>
-                              <option value="resolved">Resolved</option>
-                            </select>
-                          </div>
-                          <p className="text-[#A9A297] leading-relaxed">{inq.message}</p>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* TAB 2: FULL-SITE BRAND, LOGO, STORY, CONTACT, PAGES & FAQ CMS */}
-          {activeTab === 'cms' && cms && (
-            <form onSubmit={handleSaveCms} className="space-y-8">
-              <div className="bg-[#121C1A] border border-[#F4EFE6]/12 rounded-xl p-6 space-y-5">
-                <div className="flex items-center justify-between">
-                  <h2 className="font-display text-xl text-[#F4EFE6]">
-                    {lang === 'bn'
-                      ? 'ব্র্যান্ড আইডেন্টিটি ও সার্কুলার লোগো'
-                      : 'Brand Identity & Circular Logo Area'}
-                  </h2>
-                  <BrandLogoMark
-                    logoImageUrl={cms.logoImageUrl}
-                    brandName={cms.brandNameEn}
-                    logoText={cms.logoText}
-                    size="lg"
-                  />
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">Brand Name (BN)</label>
-                    <input
-                      value={cms.brandNameBn}
-                      onChange={(e) => setCms({ ...cms, brandNameBn: e.target.value })}
-                      className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-sm text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">Brand Name (EN)</label>
-                    <input
-                      value={cms.brandNameEn}
-                      onChange={(e) => setCms({ ...cms, brandNameEn: e.target.value })}
-                      className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-sm text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">
-                      Circular Monogram Fallback
-                    </label>
-                    <input
-                      value={cms.logoText}
-                      onChange={(e) => setCms({ ...cms, logoText: e.target.value })}
-                      className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-sm text-[#F4EFE6]"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">
-                      Logo Image / SVG URL (Circular Header Slot)
-                    </label>
-                    <input
-                      value={cms.logoImageUrl}
-                      onChange={(e) => setCms({ ...cms, logoImageUrl: e.target.value })}
-                      placeholder="/uploads/brand-logo.svg"
-                      className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-sm text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div className="flex gap-3">
-                    <label className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-[#CE8B73]/50 text-xs text-[#F4EFE6] cursor-pointer hover:bg-[#CE8B73]/10">
-                      <Upload className="w-4 h-4 text-[#CE8B73]" />
-                      <span>Upload Logo (PNG / SVG / WebP)</span>
-                      <input
-                        type="file"
-                        accept="image/*,.svg"
-                        className="hidden"
-                        onChange={(e: ChangeEvent<HTMLInputElement>) => {
-                          const f = e.target.files?.[0];
-                          if (f) uploadImageFile(f, (url) => setCms({ ...cms, logoImageUrl: url }));
-                        }}
-                      />
-                    </label>
-                    {cms.logoImageUrl && (
-                      <button
-                        type="button"
-                        onClick={() => setCms({ ...cms, logoImageUrl: '' })}
-                        className="px-3 py-2 rounded-lg border border-[#F4EFE6]/15 text-xs text-[#A9A297]"
-                      >
-                        Clear
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              {/* Hero, Story & Delivery */}
-              <div className="bg-[#121C1A] border border-[#F4EFE6]/12 rounded-xl p-6 space-y-5">
-                <h2 className="font-display text-xl text-[#F4EFE6]">Hero, Story & Delivery Rules</h2>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">Announcement (BN)</label>
-                    <input
-                      value={cms.announcementBn}
-                      onChange={(e) => setCms({ ...cms, announcementBn: e.target.value })}
-                      className="w-full px-3.5 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-sm text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">Announcement (EN)</label>
-                    <input
-                      value={cms.announcementEn}
-                      onChange={(e) => setCms({ ...cms, announcementEn: e.target.value })}
-                      className="w-full px-3.5 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-sm text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">Hero Headline (BN)</label>
-                    <input
-                      value={cms.heroTitleBn}
-                      onChange={(e) => setCms({ ...cms, heroTitleBn: e.target.value })}
-                      className="w-full px-3.5 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-sm text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">Hero Headline (EN)</label>
-                    <input
-                      value={cms.heroTitleEn}
-                      onChange={(e) => setCms({ ...cms, heroTitleEn: e.target.value })}
-                      className="w-full px-3.5 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-sm text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">Hero Subtitle (BN)</label>
-                    <textarea
-                      rows={2}
-                      value={cms.heroSubtitleBn}
-                      onChange={(e) => setCms({ ...cms, heroSubtitleBn: e.target.value })}
-                      className="w-full px-3.5 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-sm text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">Hero Subtitle (EN)</label>
-                    <textarea
-                      rows={2}
-                      value={cms.heroSubtitleEn}
-                      onChange={(e) => setCms({ ...cms, heroSubtitleEn: e.target.value })}
-                      className="w-full px-3.5 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-sm text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">Hero CTA (BN / EN)</label>
-                    <div className="grid grid-cols-2 gap-2">
-                      <input
-                        value={cms.heroCtaBn}
-                        onChange={(e) => setCms({ ...cms, heroCtaBn: e.target.value })}
-                        className="px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
-                      />
-                      <input
-                        value={cms.heroCtaEn}
-                        onChange={(e) => setCms({ ...cms, heroCtaEn: e.target.value })}
-                        className="px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
-                      />
-                    </div>
-                  </div>
-                  <div className="flex gap-2 items-end">
-                    <div className="flex-1">
-                      <label className="block text-xs text-[#A9A297] mb-1">Hero Image URL</label>
-                      <input
-                        value={cms.heroImageUrl}
-                        onChange={(e) => setCms({ ...cms, heroImageUrl: e.target.value })}
-                        className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
-                      />
-                    </div>
-                    <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[#CE8B73]/50 text-xs text-[#F4EFE6] cursor-pointer">
-                      <Upload className="w-3.5 h-3.5 text-[#CE8B73]" />
-                      <span>Upload</span>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        className="hidden"
-                        onChange={(e: ChangeEvent<HTMLInputElement>) => {
-                          const f = e.target.files?.[0];
-                          if (f) uploadImageFile(f, (url) => setCms({ ...cms, heroImageUrl: url }));
-                        }}
-                      />
-                    </label>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-[#F4EFE6]/10">
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">Brand Story (BN)</label>
-                    <textarea
-                      rows={2}
-                      value={cms.storyBodyBn}
-                      onChange={(e) => setCms({ ...cms, storyBodyBn: e.target.value })}
-                      className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">Brand Story (EN)</label>
-                    <textarea
-                      rows={2}
-                      value={cms.storyBodyEn}
-                      onChange={(e) => setCms({ ...cms, storyBodyEn: e.target.value })}
-                      className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-[#F4EFE6]/10">
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">Dhaka Delivery (BDT)</label>
-                    <input
-                      type="number"
-                      value={cms.dhakaDeliveryFee}
-                      onChange={(e) => setCms({ ...cms, dhakaDeliveryFee: Number(e.target.value) })}
-                      className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs font-mono-num text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">Outside Dhaka (BDT)</label>
-                    <input
-                      type="number"
-                      value={cms.outsideDhakaDeliveryFee}
-                      onChange={(e) =>
-                        setCms({ ...cms, outsideDhakaDeliveryFee: Number(e.target.value) })
-                      }
-                      className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs font-mono-num text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">
-                      Free Shipping Threshold (BDT)
-                    </label>
-                    <input
-                      type="number"
-                      value={cms.freeShippingThreshold}
-                      onChange={(e) =>
-                        setCms({ ...cms, freeShippingThreshold: Number(e.target.value) })
-                      }
-                      className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs font-mono-num text-[#F4EFE6]"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {/* Social, Contact, Static Pages & FAQ CRUD */}
-              <div className="bg-[#121C1A] border border-[#F4EFE6]/12 rounded-xl p-6 space-y-5">
-                <h2 className="font-display text-xl text-[#F4EFE6]">
-                  Contact Details, Social Links & Static Pages
-                </h2>
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">Facebook Page URL</label>
-                    <input
-                      value={cms.socialLinks.facebookUrl}
-                      onChange={(e) =>
-                        setCms({
-                          ...cms,
-                          socialLinks: { ...cms.socialLinks, facebookUrl: e.target.value },
-                        })
-                      }
-                      className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">Instagram URL</label>
-                    <input
-                      value={cms.socialLinks.instagramUrl}
-                      onChange={(e) =>
-                        setCms({
-                          ...cms,
-                          socialLinks: { ...cms.socialLinks, instagramUrl: e.target.value },
-                        })
-                      }
-                      className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">WhatsApp Number</label>
-                    <input
-                      value={cms.socialLinks.whatsappNumber}
-                      onChange={(e) =>
-                        setCms({
-                          ...cms,
-                          socialLinks: { ...cms.socialLinks, whatsappNumber: e.target.value },
-                        })
-                      }
-                      placeholder="e.g. 8801XXXXXXXXX"
-                      className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs font-mono-num text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">Messenger Username</label>
-                    <input
-                      value={cms.socialLinks.messengerUsername}
-                      onChange={(e) =>
-                        setCms({
-                          ...cms,
-                          socialLinks: { ...cms.socialLinks, messengerUsername: e.target.value },
-                        })
-                      }
-                      className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">Support Phone</label>
-                    <input
-                      value={cms.pages.contactPhone}
-                      onChange={(e) =>
-                        setCms({ ...cms, pages: { ...cms.pages, contactPhone: e.target.value } })
-                      }
-                      className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs font-mono-num text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">Support Email</label>
-                    <input
-                      value={cms.pages.contactEmail}
-                      onChange={(e) =>
-                        setCms({ ...cms, pages: { ...cms.pages, contactEmail: e.target.value } })
-                      }
-                      className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">Address (BN)</label>
-                    <input
-                      value={cms.pages.contactAddressBn}
-                      onChange={(e) =>
-                        setCms({
-                          ...cms,
-                          pages: { ...cms.pages, contactAddressBn: e.target.value },
-                        })
-                      }
-                      className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">Address (EN)</label>
-                    <input
-                      value={cms.pages.contactAddressEn}
-                      onChange={(e) =>
-                        setCms({
-                          ...cms,
-                          pages: { ...cms.pages, contactAddressEn: e.target.value },
-                        })
-                      }
-                      className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
-                    />
-                  </div>
-                </div>
-
-                {/* FAQ Manager */}
-                <div className="pt-4 border-t border-[#F4EFE6]/10 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-sm font-semibold text-[#CE8B73]">
-                      FAQ Items ({cms.pages.faqItems.length})
-                    </h3>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const nextFaq: FAQItem = {
-                          id: `faq-${Date.now()}`,
-                          questionBn: 'নতুন প্রশ্ন',
-                          questionEn: 'New Question',
-                          answerBn: 'উত্তর লিখুন',
-                          answerEn: 'Write answer here',
-                        };
-                        setCms({
-                          ...cms,
-                          pages: { ...cms.pages, faqItems: [...cms.pages.faqItems, nextFaq] },
-                        });
-                      }}
-                      className="px-3 py-1.5 rounded-lg border border-[#CE8B73]/50 text-xs text-[#CE8B73] inline-flex items-center gap-1"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>Add FAQ</span>
-                    </button>
-                  </div>
-                  <div className="space-y-3">
-                    {cms.pages.faqItems.map((faq, idx) => (
-                      <div
-                        key={faq.id}
-                        className="p-3.5 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/10 space-y-2"
-                      >
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                          <input
-                            value={faq.questionBn}
-                            placeholder="Question (BN)"
-                            onChange={(e) => {
-                              const next = [...cms.pages.faqItems];
-                              next[idx] = { ...faq, questionBn: e.target.value };
-                              setCms({ ...cms, pages: { ...cms.pages, faqItems: next } });
-                            }}
-                            className="px-2.5 py-1.5 rounded bg-[#121C1A] border border-[#F4EFE6]/10 text-xs text-[#F4EFE6]"
-                          />
-                          <input
-                            value={faq.questionEn}
-                            placeholder="Question (EN)"
-                            onChange={(e) => {
-                              const next = [...cms.pages.faqItems];
-                              next[idx] = { ...faq, questionEn: e.target.value };
-                              setCms({ ...cms, pages: { ...cms.pages, faqItems: next } });
-                            }}
-                            className="px-2.5 py-1.5 rounded bg-[#121C1A] border border-[#F4EFE6]/10 text-xs text-[#F4EFE6]"
-                          />
-                        </div>
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                          <input
-                            value={faq.answerBn}
-                            placeholder="Answer (BN)"
-                            onChange={(e) => {
-                              const next = [...cms.pages.faqItems];
-                              next[idx] = { ...faq, answerBn: e.target.value };
-                              setCms({ ...cms, pages: { ...cms.pages, faqItems: next } });
-                            }}
-                            className="px-2.5 py-1.5 rounded bg-[#121C1A] border border-[#F4EFE6]/10 text-xs text-[#A9A297]"
-                          />
-                          <div className="flex gap-2">
-                            <input
-                              value={faq.answerEn}
-                              placeholder="Answer (EN)"
-                              onChange={(e) => {
-                                const next = [...cms.pages.faqItems];
-                                next[idx] = { ...faq, answerEn: e.target.value };
-                                setCms({ ...cms, pages: { ...cms.pages, faqItems: next } });
-                              }}
-                              className="flex-1 px-2.5 py-1.5 rounded bg-[#121C1A] border border-[#F4EFE6]/10 text-xs text-[#A9A297]"
-                            />
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setCms({
-                                  ...cms,
-                                  pages: {
-                                    ...cms.pages,
-                                    faqItems: cms.pages.faqItems.filter((f) => f.id !== faq.id),
-                                  },
-                                })
-                              }
-                              aria-label="Remove FAQ"
-                              className="p-1.5 text-[#A9A297] hover:text-red-400"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex justify-end">
-                <button
-                  type="submit"
-                  className="px-7 py-3 rounded-lg bg-[#CE8B73] hover:bg-[#DF9E87] text-[#0B1211] font-semibold text-sm transition-colors"
-                >
-                  {lang === 'bn' ? 'সব CMS পরিবর্তন সংরক্ষণ করুন' : 'Save Full-Site CMS Changes'}
-                </button>
-              </div>
-            </form>
-          )}
-
-          {/* TAB 3: CATEGORIES & MULTI-VARIANT PRODUCTS */}
-          {activeTab === 'catalog' && (
-            <div className="space-y-10">
-              {/* Category Management */}
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                <form
-                  onSubmit={editingCat ? handleSaveEditedCategory : handleCreateCategory}
-                  className="lg:col-span-5 bg-[#121C1A] border border-[#F4EFE6]/12 rounded-xl p-6 space-y-4"
-                >
-                  <div className="flex items-center justify-between">
-                    <h2 className="font-display text-xl text-[#F4EFE6] flex items-center gap-2">
-                      <FolderPlus className="w-5 h-5 text-[#CE8B73]" />
-                      <span>{editingCat ? 'Edit Category' : 'Add Category'}</span>
-                    </h2>
-                    {editingCat && (
-                      <button
-                        type="button"
-                        onClick={() => setEditingCat(null)}
-                        className="text-xs text-[#A9A297] underline"
-                      >
-                        Cancel
-                      </button>
-                    )}
-                  </div>
-                  <input
-                    required
-                    placeholder="Category Name (Bengali)"
-                    value={editingCat ? editingCat.nameBn : newCatBn}
-                    onChange={(e) =>
-                      editingCat
-                        ? setEditingCat({ ...editingCat, nameBn: e.target.value })
-                        : setNewCatBn(e.target.value)
-                    }
-                    className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-sm text-[#F4EFE6]"
-                  />
-                  <input
-                    required
-                    placeholder="Category Name (English)"
-                    value={editingCat ? editingCat.nameEn : newCatEn}
-                    onChange={(e) =>
-                      editingCat
-                        ? setEditingCat({ ...editingCat, nameEn: e.target.value })
-                        : setNewCatEn(e.target.value)
-                    }
-                    className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-sm text-[#F4EFE6]"
-                  />
-                  <input
-                    placeholder="Description (Bengali)"
-                    value={editingCat ? editingCat.descriptionBn : newCatDescBn}
-                    onChange={(e) =>
-                      editingCat
-                        ? setEditingCat({ ...editingCat, descriptionBn: e.target.value })
-                        : setNewCatDescBn(e.target.value)
-                    }
-                    className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-sm text-[#F4EFE6]"
-                  />
-                  <div className="flex items-center gap-3">
-                    <input
-                      placeholder="Image URL"
-                      value={editingCat ? editingCat.imageUrl : newCatImage}
-                      onChange={(e) =>
-                        editingCat
-                          ? setEditingCat({ ...editingCat, imageUrl: e.target.value })
-                          : setNewCatImage(e.target.value)
-                      }
-                      className="flex-1 px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
-                    />
-                    <label className="px-3 py-2 rounded-lg border border-[#CE8B73]/50 text-xs text-[#F4EFE6] cursor-pointer shrink-0">
-                      Upload
-                      <input
-                        type="file"
-                        accept="image/*"
-                        className="hidden"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          if (f)
-                            uploadImageFile(f, (u) =>
-                              editingCat
-                                ? setEditingCat({ ...editingCat, imageUrl: u })
-                                : setNewCatImage(u)
-                            );
-                        }}
-                      />
-                    </label>
-                  </div>
-                  <button
-                    type="submit"
-                    className="w-full py-2.5 rounded-lg bg-[#CE8B73] text-[#0B1211] font-semibold text-xs"
-                  >
-                    {editingCat ? 'Save Category Changes' : 'Add Category'}
-                  </button>
-                </form>
-
-                <div className="lg:col-span-7 bg-[#121C1A] border border-[#F4EFE6]/12 rounded-xl p-6 space-y-4">
-                  <h2 className="font-display text-xl text-[#F4EFE6]">
-                    Categories ({categories.length})
-                  </h2>
-                  <div className="space-y-2.5">
-                    {categories.map((c) => (
-                      <div
-                        key={c.id}
-                        className="flex items-center justify-between gap-4 p-3 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/10"
-                      >
-                        <div className="flex items-center gap-3">
-                          <img
-                            src={c.imageUrl}
-                            alt={c.nameEn}
-                            className="w-11 h-11 rounded object-cover"
-                          />
-                          <div>
-                            <div className="text-sm font-medium text-[#F4EFE6]">
-                              {c.nameBn} / {c.nameEn}
-                            </div>
-                            <div className="text-xs text-[#A9A297]">{c.slug}</div>
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setEditingCat(c)}
-                            aria-label={`Edit ${c.nameEn}`}
-                            className="p-1.5 text-[#A9A297] hover:text-[#CE8B73]"
-                          >
-                            <Edit3 className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteCategory(c.id)}
-                            aria-label={`Delete ${c.nameEn}`}
-                            className="p-1.5 text-[#A9A297] hover:text-red-400"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              {/* Multi-Variant & Multi-Image Product Manager */}
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                <form
-                  onSubmit={handleSaveProduct}
-                  className="lg:col-span-6 bg-[#121C1A] border border-[#F4EFE6]/12 rounded-xl p-6 space-y-4"
-                >
-                  <div className="flex items-center justify-between">
-                    <h2 className="font-display text-xl text-[#F4EFE6] flex items-center gap-2">
-                      <Plus className="w-5 h-5 text-[#CE8B73]" />
-                      <span>{editingProdId ? 'Edit Product (Full Variants & Gallery)' : 'Add New Product'}</span>
-                    </h2>
-                    {editingProdId && (
-                      <button
-                        type="button"
-                        onClick={resetProductForm}
-                        className="text-xs text-[#A9A297] underline"
-                      >
-                        Cancel Edit
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <input
-                      required
-                      placeholder="Product Title (Bengali)"
-                      value={prodTitleBn}
-                      onChange={(e) => setProdTitleBn(e.target.value)}
-                      className="px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-sm text-[#F4EFE6]"
-                    />
-                    <input
-                      required
-                      placeholder="Product Title (English)"
-                      value={prodTitleEn}
-                      onChange={(e) => setProdTitleEn(e.target.value)}
-                      className="px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-sm text-[#F4EFE6]"
-                    />
-                    <input
-                      placeholder="Subtitle (BN)"
-                      value={prodSubBn}
-                      onChange={(e) => setProdSubBn(e.target.value)}
-                      className="px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
-                    />
-                    <input
-                      placeholder="Subtitle (EN)"
-                      value={prodSubEn}
-                      onChange={(e) => setProdSubEn(e.target.value)}
-                      className="px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <textarea
-                      rows={2}
-                      placeholder="Description (BN)"
-                      value={prodDescBn}
-                      onChange={(e) => setProdDescBn(e.target.value)}
-                      className="px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
-                    />
-                    <textarea
-                      rows={2}
-                      placeholder="Description (EN)"
-                      value={prodDescEn}
-                      onChange={(e) => setProdDescEn(e.target.value)}
-                      className="px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                    <select
-                      aria-label="Product Category"
-                      value={prodCatId}
-                      onChange={(e) => setProdCatId(e.target.value)}
-                      className="col-span-2 px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
-                    >
-                      {categories.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.nameBn} ({c.nameEn})
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      type="number"
-                      required
-                      min={1}
-                      placeholder="Price (BDT)"
-                      value={prodPrice}
-                      onChange={(e) => setProdPrice(Number(e.target.value))}
-                      className="px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs font-mono-num text-[#F4EFE6]"
-                    />
-                    <input
-                      type="number"
-                      placeholder="Compare Price"
-                      value={prodComparePrice}
-                      onChange={(e) => setProdComparePrice(e.target.value)}
-                      className="px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs font-mono-num text-[#F4EFE6]"
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-3 gap-3 items-center text-xs text-[#F4EFE6]">
-                    <input
-                      placeholder="Base SKU"
-                      value={prodSku}
-                      onChange={(e) => setProdSku(e.target.value)}
-                      className="px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs font-mono-num text-[#F4EFE6]"
-                    />
-                    <label className="flex items-center gap-2">
-                      <input
-                        type="checkbox"
-                        checked={prodFeatured}
-                        onChange={(e) => setProdFeatured(e.target.checked)}
-                      />
-                      <span>Featured</span>
-                    </label>
-                    <label className="flex items-center gap-2">
-                      <input
-                        type="checkbox"
-                        checked={prodIsActive}
-                        onChange={(e) => setProdIsActive(e.target.checked)}
-                      />
-                      <span>Active</span>
-                    </label>
-                  </div>
-
-                  {/* Multi-Image Gallery Manager */}
-                  <div className="p-3.5 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/10 space-y-2.5">
-                    <div className="text-xs font-semibold text-[#CE8B73]">
-                      Product Images ({prodImages.length})
-                    </div>
-                    <div className="flex flex-wrap gap-2">
-                      {prodImages.map((imgUrl, idx) => (
-                        <div
-                          key={`${imgUrl}-${idx}`}
-                          className="relative w-16 h-16 rounded border border-[#F4EFE6]/20 overflow-hidden group"
-                        >
-                          <img src={imgUrl} alt="" className="w-full h-full object-cover" />
-                          {prodImages.length > 1 && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setProdImages((prev) => prev.filter((_, i) => i !== idx))
-                              }
-                              aria-label="Remove image"
-                              className="absolute top-0.5 right-0.5 w-5 h-5 rounded-full bg-[#0B1211]/85 text-red-300 text-[10px] flex items-center justify-center"
-                            >
-                              ×
-                            </button>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                    <div className="flex gap-2">
-                      <input
-                        placeholder="Add Image URL..."
-                        value={newImageUrlInput}
-                        onChange={(e) => setNewImageUrlInput(e.target.value)}
-                        className="flex-1 px-2.5 py-1.5 rounded bg-[#121C1A] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (newImageUrlInput.trim()) {
-                            setProdImages((prev) => [...prev, newImageUrlInput.trim()]);
-                            setNewImageUrlInput('');
-                          }
-                        }}
-                        className="px-3 py-1.5 rounded border border-[#F4EFE6]/20 text-xs text-[#F4EFE6]"
-                      >
-                        Add URL
-                      </button>
-                      <label className="px-3 py-1.5 rounded border border-[#CE8B73]/50 text-xs text-[#CE8B73] cursor-pointer">
-                        Upload
-                        <input
-                          type="file"
-                          accept="image/*"
-                          className="hidden"
-                          onChange={(e) => {
-                            const f = e.target.files?.[0];
-                            if (f) uploadImageFile(f, (u) => setProdImages((prev) => [...prev, u]));
-                          }}
-                        />
-                      </label>
-                    </div>
-                  </div>
-
-                  {/* Multi-Variant Editor (Sizes / Shades / Stock / Price Delta) */}
-                  <div className="p-3.5 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/10 space-y-2.5">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-semibold text-[#CE8B73]">
-                        Product Variants ({prodVariants.length})
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setProdVariants((prev) => [...prev, EMPTY_VARIANT()])}
-                        className="px-2.5 py-1 rounded border border-[#CE8B73]/50 text-[11px] text-[#CE8B73]"
-                      >
-                        + Add Variant
-                      </button>
-                    </div>
-                    <div className="space-y-2 max-h-56 overflow-y-auto">
-                      {prodVariants.map((v, idx) => (
-                        <div
-                          key={v.id}
-                          className="grid grid-cols-12 gap-1.5 items-center text-[11px]"
-                        >
-                          <input
-                            value={v.labelBn}
-                            placeholder="Label BN"
-                            onChange={(e) => {
-                              const next = [...prodVariants];
-                              next[idx] = { ...v, labelBn: e.target.value };
-                              setProdVariants(next);
-                            }}
-                            className="col-span-3 px-2 py-1.5 rounded bg-[#121C1A] border border-[#F4EFE6]/10 text-[#F4EFE6]"
-                          />
-                          <input
-                            value={v.labelEn}
-                            placeholder="Label EN"
-                            onChange={(e) => {
-                              const next = [...prodVariants];
-                              next[idx] = { ...v, labelEn: e.target.value };
-                              setProdVariants(next);
-                            }}
-                            className="col-span-3 px-2 py-1.5 rounded bg-[#121C1A] border border-[#F4EFE6]/10 text-[#F4EFE6]"
-                          />
-                          <input
-                            value={v.sku}
-                            placeholder="SKU"
-                            onChange={(e) => {
-                              const next = [...prodVariants];
-                              next[idx] = { ...v, sku: e.target.value };
-                              setProdVariants(next);
-                            }}
-                            className="col-span-2 px-2 py-1.5 rounded bg-[#121C1A] border border-[#F4EFE6]/10 font-mono-num text-[#F4EFE6]"
-                          />
-                          <input
-                            type="number"
-                            value={v.stock}
-                            placeholder="Stock"
-                            title="Stock"
-                            onChange={(e) => {
-                              const next = [...prodVariants];
-                              next[idx] = { ...v, stock: Math.max(0, Number(e.target.value)) };
-                              setProdVariants(next);
-                            }}
-                            className="col-span-2 px-2 py-1.5 rounded bg-[#121C1A] border border-[#F4EFE6]/10 font-mono-num text-[#F4EFE6]"
-                          />
-                          <input
-                            type="number"
-                            value={v.priceDeltaBDT || 0}
-                            placeholder="+BDT"
-                            title="Price Delta BDT"
-                            onChange={(e) => {
-                              const next = [...prodVariants];
-                              next[idx] = { ...v, priceDeltaBDT: Number(e.target.value) };
-                              setProdVariants(next);
-                            }}
-                            className="col-span-1 px-1.5 py-1.5 rounded bg-[#121C1A] border border-[#F4EFE6]/10 font-mono-num text-[#F4EFE6]"
-                          />
-                          {prodVariants.length > 1 && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setProdVariants((prev) => prev.filter((_, i) => i !== idx))
-                              }
-                              aria-label="Remove variant"
-                              className="col-span-1 text-[#A9A297] hover:text-red-400 flex justify-center"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-
-                  <button
-                    type="submit"
-                    className="w-full py-3 rounded-lg bg-[#CE8B73] text-[#0B1211] font-semibold text-xs"
-                  >
-                    {editingProdId ? 'Update Product' : 'Create Product'}
-                  </button>
-                </form>
-
-                {/* Product List */}
-                <div className="lg:col-span-6 bg-[#121C1A] border border-[#F4EFE6]/12 rounded-xl p-6 space-y-4">
-                  <h2 className="font-display text-xl text-[#F4EFE6]">
-                    Catalog Inventory ({products.length})
-                  </h2>
-                  <div className="space-y-3 max-h-[680px] overflow-y-auto">
-                    {products.map((p) => (
-                      <div
-                        key={p.id}
-                        className="flex items-center justify-between gap-3 p-3.5 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/10"
-                      >
-                        <div className="flex items-center gap-3 min-w-0">
-                          <img
-                            src={p.images[0]}
-                            alt={p.titleEn}
-                            className="w-12 h-12 rounded object-cover shrink-0"
-                          />
-                          <div className="min-w-0">
-                            <div className="text-sm font-medium text-[#F4EFE6] truncate">
-                              {p.titleEn}
-                            </div>
-                            <div className="text-xs text-[#A9A297] font-mono-num">
-                              {formatBDT(p.priceBDT, lang)} · {p.variants.length} variants · Stock:{' '}
-                              {getTotalProductStock(p)}
-                            </div>
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => startEditProduct(p)}
-                            aria-label={`Edit ${p.titleEn}`}
-                            className="px-2.5 py-1.5 rounded border border-[#F4EFE6]/15 text-xs text-[#CE8B73] hover:border-[#CE8B73]"
-                          >
-                            Edit
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteProduct(p.id)}
-                            aria-label={`Delete ${p.titleEn}`}
-                            className="p-1.5 text-[#A9A297] hover:text-red-400"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* TAB 4: PROMO FUNNEL PAGES CRUD */}
-          {activeTab === 'promo' && (
-            <div className="space-y-6">
-              <form
-                onSubmit={handleCreatePromo}
-                className="bg-[#121C1A] border border-[#CE8B73]/30 rounded-xl p-6 space-y-4"
-              >
-                <h2 className="font-display text-xl text-[#F4EFE6]">Create New Promo Funnel</h2>
-                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-                  <input
-                    required
-                    placeholder="Campaign Title (BN)"
-                    value={newPromoTitleBn}
-                    onChange={(e) => setNewPromoTitleBn(e.target.value)}
-                    className="px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
-                  />
-                  <input
-                    required
-                    placeholder="Campaign Title (EN)"
-                    value={newPromoTitleEn}
-                    onChange={(e) => setNewPromoTitleEn(e.target.value)}
-                    className="px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
-                  />
-                  <select
-                    aria-label="Featured Promo Product"
-                    value={newPromoProductId}
-                    onChange={(e) => setNewPromoProductId(e.target.value)}
-                    className="px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6]"
-                  >
-                    {products.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.titleEn}
-                      </option>
-                    ))}
-                  </select>
-                  <div className="flex gap-2">
-                    <input
-                      type="number"
-                      value={newPromoPrice}
-                      onChange={(e) => setNewPromoPrice(Number(e.target.value))}
-                      placeholder="Offer Price"
-                      className="w-28 px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs font-mono-num text-[#F4EFE6]"
-                    />
-                    <button
-                      type="submit"
-                      className="flex-1 px-4 py-2 rounded-lg bg-[#CE8B73] text-[#0B1211] text-xs font-semibold"
-                    >
-                      Create Funnel
-                    </button>
-                  </div>
-                </div>
-              </form>
-
-              {promoPages.map((pp) => (
-                <div
-                  key={pp.id}
-                  className="bg-[#121C1A] border border-[#F4EFE6]/12 rounded-xl p-6 space-y-4"
-                >
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                    <div>
-                      <label className="block text-xs text-[#A9A297] mb-1">Promo Title (BN)</label>
-                      <input
-                        value={pp.titleBn}
-                        onChange={(e) =>
-                          setPromoPages((prev) =>
-                            prev.map((x) => (x.id === pp.id ? { ...x, titleBn: e.target.value } : x))
-                          )
-                        }
-                        className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-sm text-[#F4EFE6]"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs text-[#A9A297] mb-1">Promo Title (EN)</label>
-                      <input
-                        value={pp.titleEn}
-                        onChange={(e) =>
-                          setPromoPages((prev) =>
-                            prev.map((x) => (x.id === pp.id ? { ...x, titleEn: e.target.value } : x))
-                          )
-                        }
-                        className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-sm text-[#F4EFE6]"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs text-[#A9A297] mb-1">Offer Price (BDT)</label>
-                      <input
-                        type="number"
-                        value={pp.offerPriceBDT}
-                        onChange={(e) =>
-                          setPromoPages((prev) =>
-                            prev.map((x) =>
-                              x.id === pp.id ? { ...x, offerPriceBDT: Number(e.target.value) } : x
-                            )
-                          )
-                        }
-                        className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-sm font-mono-num text-[#F4EFE6]"
-                      />
-                    </div>
-                  </div>
-                  <div className="flex items-center justify-between gap-4">
-                    <label className="flex items-center gap-2 text-xs text-[#F4EFE6]">
-                      <input
-                        type="checkbox"
-                        checked={pp.isPublished}
-                        onChange={(e) =>
-                          setPromoPages((prev) =>
-                            prev.map((x) =>
-                              x.id === pp.id ? { ...x, isPublished: e.target.checked } : x
-                            )
-                          )
-                        }
-                      />
-                      <span>Published</span>
-                    </label>
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() => handleDeletePromo(pp.id)}
-                        className="px-3 py-2 rounded-lg border border-red-400/30 text-xs text-red-300"
-                      >
-                        Delete
-                      </button>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          if (!adminToken) return;
-                          const res = await fetch(`/api/admin/promo-pages/${pp.id}`, {
-                            method: 'PUT',
-                            headers: authHeaders(),
-                            body: JSON.stringify(pp),
-                          });
-                          if (res.ok) {
-                            onStorefrontDataChanged();
-                            showNotice('Promotional landing page updated.');
-                          }
-                        }}
-                        className="px-4 py-2 rounded-lg bg-[#CE8B73] text-[#0B1211] text-xs font-semibold"
-                      >
-                        Save Funnel Page
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {/* TAB 5: PAYMENTS CONFIGURATION */}
-          {activeTab === 'payments' && cms && (
-            <AdminPaymentsSection
-              lang={lang}
-              cms={cms}
-              setCms={setCms}
-              onSaveCms={handleSaveCms}
-            />
-          )}
-
-          {/* TAB 6: TRACKING & ANALYTICS */}
-          {activeTab === 'tracking' && tracking && (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-              <form
-                onSubmit={handleSaveTracking}
-                className="lg:col-span-6 bg-[#121C1A] border border-[#F4EFE6]/12 rounded-xl p-6 space-y-4"
-              >
-                <h2 className="font-display text-xl text-[#F4EFE6]">
-                  Meta Business, GTM, Stape & TikTok Setup
-                </h2>
-                <p className="text-[11px] text-[#A9A297] leading-relaxed">
-                  Stores your real Pixel/Container IDs and internal audit logs. Live external CAPI
-                  and ad-network HTTP dispatch should be connected to your Stape/Meta endpoint when
-                  deploying with production tokens.
-                </p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">Meta Business ID</label>
-                    <input
-                      value={tracking.metaBusinessId}
-                      onChange={(e) => setTracking({ ...tracking, metaBusinessId: e.target.value })}
-                      className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs font-mono-num text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">Meta Pixel ID</label>
-                    <input
-                      value={tracking.metaPixelId}
-                      onChange={(e) => setTracking({ ...tracking, metaPixelId: e.target.value })}
-                      className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs font-mono-num text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">GTM Container ID</label>
-                    <input
-                      value={tracking.gtmContainerId}
-                      onChange={(e) => setTracking({ ...tracking, gtmContainerId: e.target.value })}
-                      className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs font-mono-num text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1">TikTok Pixel ID</label>
-                    <input
-                      value={tracking.tiktokPixelId}
-                      onChange={(e) => setTracking({ ...tracking, tiktokPixelId: e.target.value })}
-                      className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs font-mono-num text-[#F4EFE6]"
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="block text-xs text-[#A9A297] mb-1">
-                      Stape Server-Side Container URL
-                    </label>
-                    <input
-                      value={tracking.stapeServerUrl}
-                      onChange={(e) => setTracking({ ...tracking, stapeServerUrl: e.target.value })}
-                      className="w-full px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs font-mono-num text-[#F4EFE6]"
-                    />
-                  </div>
-                </div>
-                <label className="flex items-center gap-2 text-xs text-[#F4EFE6]">
-                  <input
-                    type="checkbox"
-                    checked={tracking.metaCapiEnabled}
-                    onChange={(e) => setTracking({ ...tracking, metaCapiEnabled: e.target.checked })}
-                  />
-                  <span>Enable Meta Server-Side Conversion API (CAPI) Config</span>
-                </label>
-                <button
-                  type="submit"
-                  className="px-5 py-2.5 rounded-lg bg-[#CE8B73] text-[#0B1211] font-semibold text-xs"
-                >
-                  Save Tracking Configuration
-                </button>
-              </form>
-
-              <div className="lg:col-span-6 bg-[#121C1A] border border-[#F4EFE6]/12 rounded-xl p-6 space-y-4">
-                <h2 className="font-display text-xl text-[#F4EFE6]">E-Commerce Event Audit Log</h2>
-                <div className="max-h-96 overflow-y-auto divide-y divide-[#F4EFE6]/10 text-xs">
-                  {trackingEvents.map((ev) => (
-                    <div key={ev.id} className="py-3 flex items-center justify-between gap-3">
+              {/* TAB 2: FULL-SITE BRAND, LOGO, STORY, CONTACT, PAGES & FAQ CMS */}
+              {activeTab === 'cms' && cms && (
+                <form onSubmit={handleSaveCms} className="space-y-8">
+                  <div className="atelier-panel p-6 space-y-5">
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#F4EFE6]/10 pb-4">
                       <div>
-                        <div className="text-[#F4EFE6] font-medium">
-                          {ev.eventName} · <span className="text-[#CE8B73]">{ev.platform}</span>
+                        <div className="text-[11px] uppercase tracking-[0.18em] text-[#CE8B73] font-sans-ui">
+                          01 · Brand Identity
                         </div>
-                        <div className="text-[#A9A297] mt-0.5">{ev.metadata || ev.orderNumber}</div>
+                        <h2 className="font-display text-xl font-semibold text-[#F4EFE6]">
+                          {lang === 'bn'
+                            ? 'ব্র্যান্ড আইডেন্টিটি ও সার্কুলার লোগো'
+                            : 'Brand Identity & Circular Logo Area'}
+                        </h2>
                       </div>
-                      <div className="text-right font-mono-num text-[#A9A297] shrink-0">
-                        {ev.valueBDT ? formatBDT(ev.valueBDT, lang) : '—'}
+                      <BrandLogoMark
+                        logoImageUrl={cms.logoImageUrl}
+                        brandName={cms.brandNameEn}
+                        logoText={cms.logoText}
+                        size="lg"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Brand Name (BN)
+                        </label>
+                        <input
+                          value={cms.brandNameBn}
+                          onChange={(e) => setCms({ ...cms, brandNameBn: e.target.value })}
+                          className="atelier-input"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Brand Name (EN)
+                        </label>
+                        <input
+                          value={cms.brandNameEn}
+                          onChange={(e) => setCms({ ...cms, brandNameEn: e.target.value })}
+                          className="atelier-input"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Circular Monogram Fallback
+                        </label>
+                        <input
+                          value={cms.logoText}
+                          onChange={(e) => setCms({ ...cms, logoText: e.target.value })}
+                          className="atelier-input"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Logo Image / SVG URL (Circular Header Slot)
+                        </label>
+                        <input
+                          value={cms.logoImageUrl}
+                          onChange={(e) => setCms({ ...cms, logoImageUrl: e.target.value })}
+                          placeholder="/uploads/brand-logo.svg"
+                          className="atelier-input font-mono-num text-xs"
+                        />
+                      </div>
+                      <div className="flex flex-wrap gap-3">
+                        <label className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-[#CE8B73]/50 text-xs text-[#F4EFE6] cursor-pointer hover:bg-[#CE8B73]/10 transition-colors">
+                          <Upload className="w-4 h-4 text-[#CE8B73]" />
+                          <span>Upload Logo (PNG / SVG / WebP)</span>
+                          <input
+                            type="file"
+                            accept="image/*,.svg"
+                            className="hidden"
+                            onChange={(e: ChangeEvent<HTMLInputElement>) => {
+                              const f = e.target.files?.[0];
+                              if (f)
+                                uploadImageFile(f, (url) => setCms({ ...cms, logoImageUrl: url }));
+                            }}
+                          />
+                        </label>
+                        {cms.logoImageUrl && (
+                          <button
+                            type="button"
+                            onClick={() => setCms({ ...cms, logoImageUrl: '' })}
+                            className="atelier-btn-secondary px-3.5 py-2 text-xs"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Hero, Story & Delivery */}
+                  <div className="atelier-panel p-6 space-y-5">
+                    <div className="border-b border-[#F4EFE6]/10 pb-3">
+                      <div className="text-[11px] uppercase tracking-[0.18em] text-[#CE8B73] font-sans-ui">
+                        02 · Storefront Hero & Shipping
+                      </div>
+                      <h2 className="font-display text-xl font-semibold text-[#F4EFE6]">
+                        Hero, Story & Delivery Rules
+                      </h2>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Announcement (BN)
+                        </label>
+                        <input
+                          value={cms.announcementBn}
+                          onChange={(e) => setCms({ ...cms, announcementBn: e.target.value })}
+                          className="atelier-input text-xs py-2"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Announcement (EN)
+                        </label>
+                        <input
+                          value={cms.announcementEn}
+                          onChange={(e) => setCms({ ...cms, announcementEn: e.target.value })}
+                          className="atelier-input text-xs py-2"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Hero Headline (BN)
+                        </label>
+                        <input
+                          value={cms.heroTitleBn}
+                          onChange={(e) => setCms({ ...cms, heroTitleBn: e.target.value })}
+                          className="atelier-input text-xs py-2"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Hero Headline (EN)
+                        </label>
+                        <input
+                          value={cms.heroTitleEn}
+                          onChange={(e) => setCms({ ...cms, heroTitleEn: e.target.value })}
+                          className="atelier-input text-xs py-2"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Hero Subtitle (BN)
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={cms.heroSubtitleBn}
+                          onChange={(e) => setCms({ ...cms, heroSubtitleBn: e.target.value })}
+                          className="atelier-input text-xs py-2"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Hero Subtitle (EN)
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={cms.heroSubtitleEn}
+                          onChange={(e) => setCms({ ...cms, heroSubtitleEn: e.target.value })}
+                          className="atelier-input text-xs py-2"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Hero CTA (BN / EN)
+                        </label>
+                        <div className="grid grid-cols-2 gap-2">
+                          <input
+                            value={cms.heroCtaBn}
+                            onChange={(e) => setCms({ ...cms, heroCtaBn: e.target.value })}
+                            className="atelier-input text-xs py-2"
+                          />
+                          <input
+                            value={cms.heroCtaEn}
+                            onChange={(e) => setCms({ ...cms, heroCtaEn: e.target.value })}
+                            className="atelier-input text-xs py-2"
+                          />
+                        </div>
+                      </div>
+                      <div className="flex gap-2 items-end">
+                        <div className="flex-1">
+                          <label className="block text-xs text-[#A9A297] mb-1.5">
+                            Hero Image URL
+                          </label>
+                          <input
+                            value={cms.heroImageUrl}
+                            onChange={(e) => setCms({ ...cms, heroImageUrl: e.target.value })}
+                            className="atelier-input text-xs py-2 font-mono-num"
+                          />
+                        </div>
+                        <label className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#CE8B73]/50 text-xs text-[#F4EFE6] cursor-pointer hover:bg-[#CE8B73]/10">
+                          <Upload className="w-3.5 h-3.5 text-[#CE8B73]" />
+                          <span>Upload</span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            className="hidden"
+                            onChange={(e: ChangeEvent<HTMLInputElement>) => {
+                              const f = e.target.files?.[0];
+                              if (f)
+                                uploadImageFile(f, (url) => setCms({ ...cms, heroImageUrl: url }));
+                            }}
+                          />
+                        </label>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-[#F4EFE6]/10">
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Brand Story (BN)
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={cms.storyBodyBn}
+                          onChange={(e) => setCms({ ...cms, storyBodyBn: e.target.value })}
+                          className="atelier-input text-xs py-2"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Brand Story (EN)
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={cms.storyBodyEn}
+                          onChange={(e) => setCms({ ...cms, storyBodyEn: e.target.value })}
+                          className="atelier-input text-xs py-2"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-3 border-t border-[#F4EFE6]/10">
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Dhaka Delivery (BDT)
+                        </label>
+                        <input
+                          type="number"
+                          value={cms.dhakaDeliveryFee}
+                          onChange={(e) =>
+                            setCms({ ...cms, dhakaDeliveryFee: Number(e.target.value) })
+                          }
+                          className="atelier-input text-xs py-2 font-mono-num"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Outside Dhaka (BDT)
+                        </label>
+                        <input
+                          type="number"
+                          value={cms.outsideDhakaDeliveryFee}
+                          onChange={(e) =>
+                            setCms({ ...cms, outsideDhakaDeliveryFee: Number(e.target.value) })
+                          }
+                          className="atelier-input text-xs py-2 font-mono-num"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Free Shipping Threshold (BDT)
+                        </label>
+                        <input
+                          type="number"
+                          value={cms.freeShippingThreshold}
+                          onChange={(e) =>
+                            setCms({ ...cms, freeShippingThreshold: Number(e.target.value) })
+                          }
+                          className="atelier-input text-xs py-2 font-mono-num"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Social, Contact, Static Pages & FAQ CRUD */}
+                  <div className="atelier-panel p-6 space-y-5">
+                    <div className="border-b border-[#F4EFE6]/10 pb-3">
+                      <div className="text-[11px] uppercase tracking-[0.18em] text-[#CE8B73] font-sans-ui">
+                        03 · Contact, Social & FAQ
+                      </div>
+                      <h2 className="font-display text-xl font-semibold text-[#F4EFE6]">
+                        Contact Details, Social Links & Static Pages
+                      </h2>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Facebook Page URL
+                        </label>
+                        <input
+                          value={cms.socialLinks.facebookUrl}
+                          onChange={(e) =>
+                            setCms({
+                              ...cms,
+                              socialLinks: { ...cms.socialLinks, facebookUrl: e.target.value },
+                            })
+                          }
+                          className="atelier-input text-xs py-2"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Instagram URL
+                        </label>
+                        <input
+                          value={cms.socialLinks.instagramUrl}
+                          onChange={(e) =>
+                            setCms({
+                              ...cms,
+                              socialLinks: { ...cms.socialLinks, instagramUrl: e.target.value },
+                            })
+                          }
+                          className="atelier-input text-xs py-2"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          WhatsApp Number
+                        </label>
+                        <input
+                          value={cms.socialLinks.whatsappNumber}
+                          onChange={(e) =>
+                            setCms({
+                              ...cms,
+                              socialLinks: { ...cms.socialLinks, whatsappNumber: e.target.value },
+                            })
+                          }
+                          placeholder="e.g. 8801XXXXXXXXX"
+                          className="atelier-input text-xs py-2 font-mono-num"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Messenger Username
+                        </label>
+                        <input
+                          value={cms.socialLinks.messengerUsername}
+                          onChange={(e) =>
+                            setCms({
+                              ...cms,
+                              socialLinks: {
+                                ...cms.socialLinks,
+                                messengerUsername: e.target.value,
+                              },
+                            })
+                          }
+                          className="atelier-input text-xs py-2"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Support Phone
+                        </label>
+                        <input
+                          value={cms.pages.contactPhone}
+                          onChange={(e) =>
+                            setCms({
+                              ...cms,
+                              pages: { ...cms.pages, contactPhone: e.target.value },
+                            })
+                          }
+                          className="atelier-input text-xs py-2 font-mono-num"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Support Email
+                        </label>
+                        <input
+                          value={cms.pages.contactEmail}
+                          onChange={(e) =>
+                            setCms({
+                              ...cms,
+                              pages: { ...cms.pages, contactEmail: e.target.value },
+                            })
+                          }
+                          className="atelier-input text-xs py-2"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">Address (BN)</label>
+                        <input
+                          value={cms.pages.contactAddressBn}
+                          onChange={(e) =>
+                            setCms({
+                              ...cms,
+                              pages: { ...cms.pages, contactAddressBn: e.target.value },
+                            })
+                          }
+                          className="atelier-input text-xs py-2"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">Address (EN)</label>
+                        <input
+                          value={cms.pages.contactAddressEn}
+                          onChange={(e) =>
+                            setCms({
+                              ...cms,
+                              pages: { ...cms.pages, contactAddressEn: e.target.value },
+                            })
+                          }
+                          className="atelier-input text-xs py-2"
+                        />
+                      </div>
+                    </div>
+
+                    {/* FAQ Manager */}
+                    <div className="pt-4 border-t border-[#F4EFE6]/10 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-sm font-semibold text-[#CE8B73]">
+                          FAQ Items ({cms.pages.faqItems.length})
+                        </h3>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextFaq: FAQItem = {
+                              id: `faq-${Date.now()}`,
+                              questionBn: 'নতুন প্রশ্ন',
+                              questionEn: 'New Question',
+                              answerBn: 'উত্তর লিখুন',
+                              answerEn: 'Write answer here',
+                            };
+                            setCms({
+                              ...cms,
+                              pages: { ...cms.pages, faqItems: [...cms.pages.faqItems, nextFaq] },
+                            });
+                          }}
+                          className="px-3 py-1.5 rounded-lg border border-[#CE8B73]/50 text-xs text-[#CE8B73] hover:bg-[#CE8B73]/10 inline-flex items-center gap-1 transition-colors"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>Add FAQ</span>
+                        </button>
+                      </div>
+                      <div className="space-y-3">
+                        {cms.pages.faqItems.map((faq, idx) => (
+                          <div
+                            key={faq.id}
+                            className="p-3.5 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/10 space-y-2.5"
+                          >
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                              <input
+                                value={faq.questionBn}
+                                placeholder="Question (BN)"
+                                onChange={(e) => {
+                                  const next = [...cms.pages.faqItems];
+                                  next[idx] = { ...faq, questionBn: e.target.value };
+                                  setCms({ ...cms, pages: { ...cms.pages, faqItems: next } });
+                                }}
+                                className="px-2.5 py-2 rounded bg-[#121C1A] border border-[#F4EFE6]/10 text-xs text-[#F4EFE6] focus:outline-none focus:border-[#CE8B73]"
+                              />
+                              <input
+                                value={faq.questionEn}
+                                placeholder="Question (EN)"
+                                onChange={(e) => {
+                                  const next = [...cms.pages.faqItems];
+                                  next[idx] = { ...faq, questionEn: e.target.value };
+                                  setCms({ ...cms, pages: { ...cms.pages, faqItems: next } });
+                                }}
+                                className="px-2.5 py-2 rounded bg-[#121C1A] border border-[#F4EFE6]/10 text-xs text-[#F4EFE6] focus:outline-none focus:border-[#CE8B73]"
+                              />
+                            </div>
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                              <input
+                                value={faq.answerBn}
+                                placeholder="Answer (BN)"
+                                onChange={(e) => {
+                                  const next = [...cms.pages.faqItems];
+                                  next[idx] = { ...faq, answerBn: e.target.value };
+                                  setCms({ ...cms, pages: { ...cms.pages, faqItems: next } });
+                                }}
+                                className="px-2.5 py-2 rounded bg-[#121C1A] border border-[#F4EFE6]/10 text-xs text-[#A9A297] focus:outline-none focus:border-[#CE8B73]"
+                              />
+                              <div className="flex gap-2">
+                                <input
+                                  value={faq.answerEn}
+                                  placeholder="Answer (EN)"
+                                  onChange={(e) => {
+                                    const next = [...cms.pages.faqItems];
+                                    next[idx] = { ...faq, answerEn: e.target.value };
+                                    setCms({ ...cms, pages: { ...cms.pages, faqItems: next } });
+                                  }}
+                                  className="flex-1 px-2.5 py-2 rounded bg-[#121C1A] border border-[#F4EFE6]/10 text-xs text-[#A9A297] focus:outline-none focus:border-[#CE8B73]"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCms({
+                                      ...cms,
+                                      pages: {
+                                        ...cms.pages,
+                                        faqItems: cms.pages.faqItems.filter((f) => f.id !== faq.id),
+                                      },
+                                    })
+                                  }
+                                  aria-label="Remove FAQ"
+                                  className="p-2 text-[#A9A297] hover:text-red-400 transition-colors"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex justify-end">
+                    <button type="submit" className="atelier-btn-primary px-7 py-3 text-sm">
+                      {lang === 'bn' ? 'সব CMS পরিবর্তন সংরক্ষণ করুন' : 'Save Full-Site CMS Changes'}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {/* TAB 3: CATEGORIES & MULTI-VARIANT PRODUCTS */}
+              {activeTab === 'catalog' && (
+                <div className="space-y-10">
+                  {/* Category Management */}
+                  <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+                    <form
+                      onSubmit={editingCat ? handleSaveEditedCategory : handleCreateCategory}
+                      className="xl:col-span-5 atelier-panel p-6 space-y-4"
+                    >
+                      <div className="flex items-center justify-between border-b border-[#F4EFE6]/10 pb-3">
+                        <h2 className="font-display text-xl font-semibold text-[#F4EFE6] flex items-center gap-2">
+                          <FolderPlus className="w-5 h-5 text-[#CE8B73]" />
+                          <span>{editingCat ? 'Edit Category' : 'Add Category'}</span>
+                        </h2>
+                        {editingCat && (
+                          <button
+                            type="button"
+                            onClick={() => setEditingCat(null)}
+                            className="text-xs text-[#A9A297] hover:text-[#F4EFE6] underline"
+                          >
+                            Cancel
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        required
+                        placeholder="Category Name (Bengali)"
+                        value={editingCat ? editingCat.nameBn : newCatBn}
+                        onChange={(e) =>
+                          editingCat
+                            ? setEditingCat({ ...editingCat, nameBn: e.target.value })
+                            : setNewCatBn(e.target.value)
+                        }
+                        className="atelier-input"
+                      />
+                      <input
+                        required
+                        placeholder="Category Name (English)"
+                        value={editingCat ? editingCat.nameEn : newCatEn}
+                        onChange={(e) =>
+                          editingCat
+                            ? setEditingCat({ ...editingCat, nameEn: e.target.value })
+                            : setNewCatEn(e.target.value)
+                        }
+                        className="atelier-input"
+                      />
+                      <input
+                        placeholder="Description (Bengali)"
+                        value={editingCat ? editingCat.descriptionBn : newCatDescBn}
+                        onChange={(e) =>
+                          editingCat
+                            ? setEditingCat({ ...editingCat, descriptionBn: e.target.value })
+                            : setNewCatDescBn(e.target.value)
+                        }
+                        className="atelier-input"
+                      />
+                      <div className="flex items-center gap-2.5">
+                        <input
+                          placeholder="Image URL"
+                          value={editingCat ? editingCat.imageUrl : newCatImage}
+                          onChange={(e) =>
+                            editingCat
+                              ? setEditingCat({ ...editingCat, imageUrl: e.target.value })
+                              : setNewCatImage(e.target.value)
+                          }
+                          className="atelier-input flex-1 text-xs py-2 font-mono-num"
+                        />
+                        <label className="px-3.5 py-2 rounded-lg border border-[#CE8B73]/50 text-xs text-[#F4EFE6] cursor-pointer shrink-0 hover:bg-[#CE8B73]/10 transition-colors">
+                          Upload
+                          <input
+                            type="file"
+                            accept="image/*"
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              if (f)
+                                uploadImageFile(f, (u) =>
+                                  editingCat
+                                    ? setEditingCat({ ...editingCat, imageUrl: u })
+                                    : setNewCatImage(u)
+                                );
+                            }}
+                          />
+                        </label>
+                      </div>
+                      <button type="submit" className="atelier-btn-primary w-full py-2.5 text-xs">
+                        {editingCat ? 'Save Category Changes' : 'Add Category'}
+                      </button>
+                    </form>
+
+                    <div className="xl:col-span-7 atelier-panel p-6 space-y-4">
+                      <h2 className="font-display text-xl font-semibold text-[#F4EFE6] border-b border-[#F4EFE6]/10 pb-3">
+                        Categories ({categories.length})
+                      </h2>
+                      <div className="space-y-2.5">
+                        {categories.map((c) => (
+                          <div
+                            key={c.id}
+                            className="flex items-center justify-between gap-4 p-3 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/10"
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <img
+                                src={c.imageUrl}
+                                alt={c.nameEn}
+                                className="w-12 h-12 rounded-md object-cover shrink-0 border border-[#F4EFE6]/10"
+                              />
+                              <div className="min-w-0">
+                                <div className="text-sm font-medium text-[#F4EFE6] truncate">
+                                  {c.nameBn} / {c.nameEn}
+                                </div>
+                                <div className="text-xs text-[#A9A297] font-mono-num">
+                                  {c.slug}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => setEditingCat(c)}
+                                aria-label={`Edit ${c.nameEn}`}
+                                className="p-2 text-[#A9A297] hover:text-[#CE8B73] transition-colors"
+                              >
+                                <Edit3 className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteCategory(c.id)}
+                                aria-label={`Delete ${c.nameEn}`}
+                                className="p-2 text-[#A9A297] hover:text-red-400 transition-colors"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Multi-Variant & Multi-Image Product Manager */}
+                  <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+                    <form
+                      onSubmit={handleSaveProduct}
+                      className="xl:col-span-6 atelier-panel p-6 space-y-4"
+                    >
+                      <div className="flex items-center justify-between border-b border-[#F4EFE6]/10 pb-3">
+                        <h2 className="font-display text-xl font-semibold text-[#F4EFE6] flex items-center gap-2">
+                          <Plus className="w-5 h-5 text-[#CE8B73]" />
+                          <span>
+                            {editingProdId
+                              ? 'Edit Product (Full Variants & Gallery)'
+                              : 'Add New Product'}
+                          </span>
+                        </h2>
+                        {editingProdId && (
+                          <button
+                            type="button"
+                            onClick={resetProductForm}
+                            className="text-xs text-[#A9A297] hover:text-[#F4EFE6] underline"
+                          >
+                            Cancel Edit
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <input
+                          required
+                          placeholder="Product Title (Bengali)"
+                          value={prodTitleBn}
+                          onChange={(e) => setProdTitleBn(e.target.value)}
+                          className="atelier-input text-sm py-2"
+                        />
+                        <input
+                          required
+                          placeholder="Product Title (English)"
+                          value={prodTitleEn}
+                          onChange={(e) => setProdTitleEn(e.target.value)}
+                          className="atelier-input text-sm py-2"
+                        />
+                        <input
+                          placeholder="Subtitle (BN)"
+                          value={prodSubBn}
+                          onChange={(e) => setProdSubBn(e.target.value)}
+                          className="atelier-input text-xs py-2"
+                        />
+                        <input
+                          placeholder="Subtitle (EN)"
+                          value={prodSubEn}
+                          onChange={(e) => setProdSubEn(e.target.value)}
+                          className="atelier-input text-xs py-2"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <textarea
+                          rows={2}
+                          placeholder="Description (BN)"
+                          value={prodDescBn}
+                          onChange={(e) => setProdDescBn(e.target.value)}
+                          className="atelier-input text-xs py-2"
+                        />
+                        <textarea
+                          rows={2}
+                          placeholder="Description (EN)"
+                          value={prodDescEn}
+                          onChange={(e) => setProdDescEn(e.target.value)}
+                          className="atelier-input text-xs py-2"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                        <select
+                          aria-label="Product Category"
+                          value={prodCatId}
+                          onChange={(e) => setProdCatId(e.target.value)}
+                          className="col-span-2 atelier-input text-xs py-2"
+                        >
+                          {categories.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.nameBn} ({c.nameEn})
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="number"
+                          required
+                          min={1}
+                          placeholder="Price (BDT)"
+                          value={prodPrice}
+                          onChange={(e) => setProdPrice(Number(e.target.value))}
+                          className="atelier-input text-xs py-2 font-mono-num"
+                        />
+                        <input
+                          type="number"
+                          placeholder="Compare Price"
+                          value={prodComparePrice}
+                          onChange={(e) => setProdComparePrice(e.target.value)}
+                          className="atelier-input text-xs py-2 font-mono-num"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-3 items-center text-xs text-[#F4EFE6]">
+                        <input
+                          placeholder="Base SKU"
+                          value={prodSku}
+                          onChange={(e) => setProdSku(e.target.value)}
+                          className="atelier-input text-xs py-2 font-mono-num"
+                        />
+                        <label className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={prodFeatured}
+                            onChange={(e) => setProdFeatured(e.target.checked)}
+                            className="accent-[#CE8B73]"
+                          />
+                          <span>Featured</span>
+                        </label>
+                        <label className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={prodIsActive}
+                            onChange={(e) => setProdIsActive(e.target.checked)}
+                            className="accent-[#CE8B73]"
+                          />
+                          <span>Active</span>
+                        </label>
+                      </div>
+
+                      {/* Multi-Image Gallery Manager */}
+                      <div className="p-4 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/10 space-y-3">
+                        <div className="text-xs font-semibold text-[#CE8B73]">
+                          Product Images ({prodImages.length})
+                        </div>
+                        <div className="flex flex-wrap gap-2.5">
+                          {prodImages.map((imgUrl, idx) => (
+                            <div
+                              key={`${imgUrl}-${idx}`}
+                              className="relative w-16 h-20 rounded border border-[#F4EFE6]/20 overflow-hidden group"
+                            >
+                              <img src={imgUrl} alt="" className="w-full h-full object-cover" />
+                              {prodImages.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setProdImages((prev) => prev.filter((_, i) => i !== idx))
+                                  }
+                                  aria-label="Remove image"
+                                  className="absolute top-1 right-1 w-5 h-5 rounded-full bg-[#0B1211]/85 text-red-300 text-[10px] flex items-center justify-center"
+                                >
+                                  ×
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <input
+                            placeholder="Add Image URL..."
+                            value={newImageUrlInput}
+                            onChange={(e) => setNewImageUrlInput(e.target.value)}
+                            className="flex-1 min-w-[160px] px-2.5 py-1.5 rounded bg-[#121C1A] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6] focus:outline-none focus:border-[#CE8B73]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (newImageUrlInput.trim()) {
+                                setProdImages((prev) => [...prev, newImageUrlInput.trim()]);
+                                setNewImageUrlInput('');
+                              }
+                            }}
+                            className="atelier-btn-secondary px-3 py-1.5 text-xs"
+                          >
+                            Add URL
+                          </button>
+                          <label className="px-3 py-1.5 rounded border border-[#CE8B73]/50 text-xs text-[#CE8B73] cursor-pointer hover:bg-[#CE8B73]/10 transition-colors">
+                            Upload
+                            <input
+                              type="file"
+                              accept="image/*"
+                              className="hidden"
+                              onChange={(e) => {
+                                const f = e.target.files?.[0];
+                                if (f)
+                                  uploadImageFile(f, (u) => setProdImages((prev) => [...prev, u]));
+                              }}
+                            />
+                          </label>
+                        </div>
+                      </div>
+
+                      {/* Multi-Variant Editor (Sizes / Shades / Stock / Price Delta) */}
+                      <div className="p-4 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/10 space-y-3">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-semibold text-[#CE8B73]">
+                            Product Variants ({prodVariants.length})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setProdVariants((prev) => [...prev, EMPTY_VARIANT()])}
+                            className="px-2.5 py-1 rounded border border-[#CE8B73]/50 text-[11px] text-[#CE8B73] hover:bg-[#CE8B73]/10 transition-colors"
+                          >
+                            + Add Variant
+                          </button>
+                        </div>
+                        <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                          {prodVariants.map((v, idx) => (
+                            <div
+                              key={v.id}
+                              className="grid grid-cols-12 gap-1.5 items-center text-[11px]"
+                            >
+                              <input
+                                value={v.labelBn}
+                                placeholder="Label BN"
+                                onChange={(e) => {
+                                  const next = [...prodVariants];
+                                  next[idx] = { ...v, labelBn: e.target.value };
+                                  setProdVariants(next);
+                                }}
+                                className="col-span-3 px-2 py-1.5 rounded bg-[#121C1A] border border-[#F4EFE6]/10 text-[#F4EFE6]"
+                              />
+                              <input
+                                value={v.labelEn}
+                                placeholder="Label EN"
+                                onChange={(e) => {
+                                  const next = [...prodVariants];
+                                  next[idx] = { ...v, labelEn: e.target.value };
+                                  setProdVariants(next);
+                                }}
+                                className="col-span-3 px-2 py-1.5 rounded bg-[#121C1A] border border-[#F4EFE6]/10 text-[#F4EFE6]"
+                              />
+                              <input
+                                value={v.sku}
+                                placeholder="SKU"
+                                onChange={(e) => {
+                                  const next = [...prodVariants];
+                                  next[idx] = { ...v, sku: e.target.value };
+                                  setProdVariants(next);
+                                }}
+                                className="col-span-2 px-2 py-1.5 rounded bg-[#121C1A] border border-[#F4EFE6]/10 font-mono-num text-[#F4EFE6]"
+                              />
+                              <input
+                                type="number"
+                                value={v.stock}
+                                placeholder="Stock"
+                                title="Stock"
+                                onChange={(e) => {
+                                  const next = [...prodVariants];
+                                  next[idx] = { ...v, stock: Math.max(0, Number(e.target.value)) };
+                                  setProdVariants(next);
+                                }}
+                                className="col-span-2 px-2 py-1.5 rounded bg-[#121C1A] border border-[#F4EFE6]/10 font-mono-num text-[#F4EFE6]"
+                              />
+                              <input
+                                type="number"
+                                value={v.priceDeltaBDT || 0}
+                                placeholder="+BDT"
+                                title="Price Delta BDT"
+                                onChange={(e) => {
+                                  const next = [...prodVariants];
+                                  next[idx] = { ...v, priceDeltaBDT: Number(e.target.value) };
+                                  setProdVariants(next);
+                                }}
+                                className="col-span-1 px-1.5 py-1.5 rounded bg-[#121C1A] border border-[#F4EFE6]/10 font-mono-num text-[#F4EFE6]"
+                              />
+                              {prodVariants.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setProdVariants((prev) => prev.filter((_, i) => i !== idx))
+                                  }
+                                  aria-label="Remove variant"
+                                  className="col-span-1 text-[#A9A297] hover:text-red-400 flex justify-center"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+
+                      <button type="submit" className="atelier-btn-primary w-full py-3 text-xs">
+                        {editingProdId ? 'Update Product' : 'Create Product'}
+                      </button>
+                    </form>
+
+                    {/* Product List */}
+                    <div className="xl:col-span-6 atelier-panel p-6 space-y-4">
+                      <h2 className="font-display text-xl font-semibold text-[#F4EFE6] border-b border-[#F4EFE6]/10 pb-3">
+                        Catalog Inventory ({products.length})
+                      </h2>
+                      <div className="space-y-3 max-h-[700px] overflow-y-auto pr-1">
+                        {products.map((p) => (
+                          <div
+                            key={p.id}
+                            className="flex items-center justify-between gap-3 p-3.5 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/10 hover:border-[#F4EFE6]/25 transition-colors"
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <img
+                                src={p.images[0]}
+                                alt={p.titleEn}
+                                className="w-12 h-14 rounded object-cover shrink-0 border border-[#F4EFE6]/10"
+                              />
+                              <div className="min-w-0">
+                                <div className="text-sm font-medium text-[#F4EFE6] truncate">
+                                  {p.titleEn}
+                                </div>
+                                <div className="text-xs text-[#A9A297] font-mono-num mt-0.5">
+                                  {formatBDT(p.priceBDT, lang)} · {p.variants.length} variants ·
+                                  Stock: {getTotalProductStock(p)}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => startEditProduct(p)}
+                                aria-label={`Edit ${p.titleEn}`}
+                                className="atelier-btn-secondary px-3 py-1.5 text-xs text-[#CE8B73]"
+                              >
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteProduct(p.id)}
+                                aria-label={`Delete ${p.titleEn}`}
+                                className="p-2 text-[#A9A297] hover:text-red-400 transition-colors"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* TAB 4: PROMO FUNNEL PAGES CRUD */}
+              {activeTab === 'promo' && (
+                <div className="space-y-6">
+                  <form
+                    onSubmit={handleCreatePromo}
+                    className="atelier-panel border-[#CE8B73]/30 p-6 space-y-4"
+                  >
+                    <h2 className="font-display text-xl font-semibold text-[#F4EFE6]">
+                      Create New Promo Funnel
+                    </h2>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+                      <input
+                        required
+                        placeholder="Campaign Title (BN)"
+                        value={newPromoTitleBn}
+                        onChange={(e) => setNewPromoTitleBn(e.target.value)}
+                        className="atelier-input text-xs py-2"
+                      />
+                      <input
+                        required
+                        placeholder="Campaign Title (EN)"
+                        value={newPromoTitleEn}
+                        onChange={(e) => setNewPromoTitleEn(e.target.value)}
+                        className="atelier-input text-xs py-2"
+                      />
+                      <select
+                        aria-label="Featured Promo Product"
+                        value={newPromoProductId}
+                        onChange={(e) => setNewPromoProductId(e.target.value)}
+                        className="atelier-input text-xs py-2"
+                      >
+                        {products.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.titleEn}
+                          </option>
+                        ))}
+                      </select>
+                      <div className="flex gap-2">
+                        <input
+                          type="number"
+                          value={newPromoPrice}
+                          onChange={(e) => setNewPromoPrice(Number(e.target.value))}
+                          placeholder="Offer Price"
+                          className="w-28 px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs font-mono-num text-[#F4EFE6] focus:outline-none focus:border-[#CE8B73]"
+                        />
+                        <button type="submit" className="atelier-btn-primary flex-1 px-4 py-2 text-xs">
+                          Create Funnel
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+
+                  {promoPages.map((pp) => (
+                    <div key={pp.id} className="atelier-panel p-6 space-y-4">
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        <div>
+                          <label className="block text-xs text-[#A9A297] mb-1.5">
+                            Promo Title (BN)
+                          </label>
+                          <input
+                            value={pp.titleBn}
+                            onChange={(e) =>
+                              setPromoPages((prev) =>
+                                prev.map((x) =>
+                                  x.id === pp.id ? { ...x, titleBn: e.target.value } : x
+                                )
+                              )
+                            }
+                            className="atelier-input text-sm py-2"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#A9A297] mb-1.5">
+                            Promo Title (EN)
+                          </label>
+                          <input
+                            value={pp.titleEn}
+                            onChange={(e) =>
+                              setPromoPages((prev) =>
+                                prev.map((x) =>
+                                  x.id === pp.id ? { ...x, titleEn: e.target.value } : x
+                                )
+                              )
+                            }
+                            className="atelier-input text-sm py-2"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#A9A297] mb-1.5">
+                            Offer Price (BDT)
+                          </label>
+                          <input
+                            type="number"
+                            value={pp.offerPriceBDT}
+                            onChange={(e) =>
+                              setPromoPages((prev) =>
+                                prev.map((x) =>
+                                  x.id === pp.id
+                                    ? { ...x, offerPriceBDT: Number(e.target.value) }
+                                    : x
+                                )
+                              )
+                            }
+                            className="atelier-input text-sm py-2 font-mono-num"
+                          />
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between gap-4 pt-2 border-t border-[#F4EFE6]/10">
+                        <label className="flex items-center gap-2 text-xs text-[#F4EFE6] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={pp.isPublished}
+                            onChange={(e) =>
+                              setPromoPages((prev) =>
+                                prev.map((x) =>
+                                  x.id === pp.id ? { ...x, isPublished: e.target.checked } : x
+                                )
+                              )
+                            }
+                            className="accent-[#CE8B73]"
+                          />
+                          <span>Published</span>
+                        </label>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleDeletePromo(pp.id)}
+                            className="px-3.5 py-2 rounded-lg border border-red-400/30 text-xs text-red-300 hover:bg-red-950/40 transition-colors"
+                          >
+                            Delete
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (!adminToken) return;
+                              const res = await fetch(`/api/admin/promo-pages/${pp.id}`, {
+                                method: 'PUT',
+                                headers: authHeaders(),
+                                body: JSON.stringify(pp),
+                              });
+                              if (res.ok) {
+                                onStorefrontDataChanged();
+                                showNotice('Promotional landing page updated.');
+                              }
+                            }}
+                            className="atelier-btn-primary px-4 py-2 text-xs"
+                          >
+                            Save Funnel Page
+                          </button>
+                        </div>
                       </div>
                     </div>
                   ))}
                 </div>
-              </div>
-            </div>
-          )}
+              )}
 
-          {/* TAB 7: SELF-HOSTED AI, AGENT A/B GOVERNANCE & STUDIO */}
-          {activeTab === 'ai' && aiConfig && agentConfig && (
-            <AdminAgentSection
-              lang={lang}
-              aiConfig={aiConfig}
-              setAiConfig={setAiConfig}
-              agentConfig={agentConfig}
-              setAgentConfig={setAgentConfig}
-              agentAuditLogs={agentAuditLogs}
-              agentApprovals={agentApprovals}
-              envSecretConfigured={envSecretConfigured}
-              maskedSecretPreview={maskedSecretPreview}
-              categories={categories}
-              products={products}
-              onSaveAiConfig={handleSaveAiConfig}
-              onTestAiConnection={handleTestAiConnection}
-              onSaveAgentConfig={handleSaveAgentConfig}
-              onRunAgentTool={handleRunAgentTool}
-              onRunAgentCommand={handleRunAgentCommand}
-              onApprovalDecision={handleApprovalDecision}
-              aiBusy={aiBusy}
-              agentCommandOutput={agentCommandOutput}
-              aiTopic={aiTopic}
-              setAiTopic={setAiTopic}
-              aiMode={aiMode}
-              setAiMode={setAiMode}
-              aiOutput={aiOutput}
-              onGenerateAiCopy={handleGenerateAiCopy}
-              renderingReel={renderingReel}
-              videoUrl={videoUrl}
-              canvasRef={canvasRef}
-              onRenderPromoReel={handleRenderPromoReel}
-            />
+              {/* TAB 5: PAYMENTS CONFIGURATION */}
+              {activeTab === 'payments' && cms && (
+                <AdminPaymentsSection
+                  lang={lang}
+                  cms={cms}
+                  setCms={setCms}
+                  onSaveCms={handleSaveCms}
+                />
+              )}
+
+              {/* TAB 6: TRACKING & ANALYTICS */}
+              {activeTab === 'tracking' && tracking && (
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+                  <form
+                    onSubmit={handleSaveTracking}
+                    className="xl:col-span-6 atelier-panel p-6 space-y-4"
+                  >
+                    <h2 className="font-display text-xl font-semibold text-[#F4EFE6]">
+                      Meta Business, GTM, Stape & TikTok Setup
+                    </h2>
+                    <p className="text-xs text-[#A9A297] leading-relaxed">
+                      Stores your real Pixel/Container IDs and internal audit logs. Live external
+                      CAPI and ad-network HTTP dispatch should be connected to your Stape/Meta
+                      endpoint when deploying with production tokens.
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Meta Business ID
+                        </label>
+                        <input
+                          value={tracking.metaBusinessId}
+                          onChange={(e) =>
+                            setTracking({ ...tracking, metaBusinessId: e.target.value })
+                          }
+                          className="atelier-input text-xs py-2 font-mono-num"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Meta Pixel ID
+                        </label>
+                        <input
+                          value={tracking.metaPixelId}
+                          onChange={(e) =>
+                            setTracking({ ...tracking, metaPixelId: e.target.value })
+                          }
+                          className="atelier-input text-xs py-2 font-mono-num"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          GTM Container ID
+                        </label>
+                        <input
+                          value={tracking.gtmContainerId}
+                          onChange={(e) =>
+                            setTracking({ ...tracking, gtmContainerId: e.target.value })
+                          }
+                          className="atelier-input text-xs py-2 font-mono-num"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          TikTok Pixel ID
+                        </label>
+                        <input
+                          value={tracking.tiktokPixelId}
+                          onChange={(e) =>
+                            setTracking({ ...tracking, tiktokPixelId: e.target.value })
+                          }
+                          className="atelier-input text-xs py-2 font-mono-num"
+                        />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                          Stape Server-Side Container URL
+                        </label>
+                        <input
+                          value={tracking.stapeServerUrl}
+                          onChange={(e) =>
+                            setTracking({ ...tracking, stapeServerUrl: e.target.value })
+                          }
+                          className="atelier-input text-xs py-2 font-mono-num"
+                        />
+                      </div>
+                    </div>
+                    <label className="flex items-center gap-2 text-xs text-[#F4EFE6] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={tracking.metaCapiEnabled}
+                        onChange={(e) =>
+                          setTracking({ ...tracking, metaCapiEnabled: e.target.checked })
+                        }
+                        className="accent-[#CE8B73]"
+                      />
+                      <span>Enable Meta Server-Side Conversion API (CAPI) Config</span>
+                    </label>
+                    <button type="submit" className="atelier-btn-primary px-5 py-2.5 text-xs">
+                      Save Tracking Configuration
+                    </button>
+                  </form>
+
+                  <div className="xl:col-span-6 atelier-panel p-6 space-y-4">
+                    <h2 className="font-display text-xl font-semibold text-[#F4EFE6] border-b border-[#F4EFE6]/10 pb-3">
+                      E-Commerce Event Audit Log
+                    </h2>
+                    <div className="max-h-96 overflow-y-auto divide-y divide-[#F4EFE6]/10 text-xs pr-1">
+                      {trackingEvents.map((ev) => (
+                        <div key={ev.id} className="py-3 flex items-center justify-between gap-3">
+                          <div>
+                            <div className="text-[#F4EFE6] font-medium">
+                              {ev.eventName}{' '}
+                              <span className="text-[#CE8B73]">· {ev.platform}</span>
+                            </div>
+                            <div className="text-[#A9A297] mt-0.5">
+                              {ev.metadata || ev.orderNumber}
+                            </div>
+                          </div>
+                          <div className="text-right font-mono-num text-[#A9A297] shrink-0">
+                            {ev.valueBDT ? formatBDT(ev.valueBDT, lang) : '—'}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* TAB 7: SELF-HOSTED AI, AGENT A/B GOVERNANCE & STUDIO */}
+              {activeTab === 'ai' && aiConfig && agentConfig && (
+                <AdminAgentSection
+                  lang={lang}
+                  aiConfig={aiConfig}
+                  setAiConfig={setAiConfig}
+                  agentConfig={agentConfig}
+                  setAgentConfig={setAgentConfig}
+                  agentAuditLogs={agentAuditLogs}
+                  agentApprovals={agentApprovals}
+                  envSecretConfigured={envSecretConfigured}
+                  maskedSecretPreview={maskedSecretPreview}
+                  categories={categories}
+                  products={products}
+                  onSaveAiConfig={handleSaveAiConfig}
+                  onTestAiConnection={handleTestAiConnection}
+                  onSaveAgentConfig={handleSaveAgentConfig}
+                  onRunAgentTool={handleRunAgentTool}
+                  onRunAgentCommand={handleRunAgentCommand}
+                  onApprovalDecision={handleApprovalDecision}
+                  aiBusy={aiBusy}
+                  agentCommandOutput={agentCommandOutput}
+                  aiTopic={aiTopic}
+                  setAiTopic={setAiTopic}
+                  aiMode={aiMode}
+                  setAiMode={setAiMode}
+                  aiOutput={aiOutput}
+                  onGenerateAiCopy={handleGenerateAiCopy}
+                  renderingReel={renderingReel}
+                  videoUrl={videoUrl}
+                  canvasRef={canvasRef}
+                  onRenderPromoReel={handleRenderPromoReel}
+                />
+              )}
+            </>
           )}
-        </>
-      )}
+        </div>
+      </div>
     </div>
   );
 }

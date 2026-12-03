@@ -1,5 +1,7 @@
-import { useRef, useState, type MouseEvent, type ReactNode } from 'react';
-import { motion, useReducedMotion } from 'motion/react';
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { motion, useReducedMotion, useScroll, useTransform } from 'motion/react';
+
+export const ATELIER_EASE = [0.16, 1, 0.3, 1] as const;
 
 export function BrandLogoMark({
   logoImageUrl,
@@ -13,6 +15,11 @@ export function BrandLogoMark({
   size?: 'sm' | 'md' | 'lg';
 }) {
   const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [logoImageUrl]);
+
   const dims =
     size === 'sm' ? 'w-7 h-7 text-[10px]' : size === 'lg' ? 'w-12 h-12 text-sm' : 'w-9 h-9 text-xs';
   const initials = (logoText || brandName || 'FC').trim().slice(0, 2).toUpperCase();
@@ -56,10 +63,10 @@ export function SectionReveal({
 
   const initial =
     variant === 'editorial'
-      ? { opacity: 0, y: 18 }
+      ? { opacity: 0.92, y: 14 }
       : variant === 'scale'
-        ? { opacity: 0, scale: 0.98 }
-        : { opacity: 0, y: 14 };
+        ? { opacity: 0.92, scale: 0.985 }
+        : { opacity: 0.92, y: 10 };
 
   const animateTarget =
     variant === 'scale' ? { opacity: 1, scale: 1 } : { opacity: 1, y: 0 };
@@ -68,16 +75,113 @@ export function SectionReveal({
     <motion.div
       initial={initial}
       whileInView={animateTarget}
-      viewport={{ once: true, amount: 0.1 }}
+      viewport={{ once: true, amount: 'some' }}
       transition={{
-        duration: 0.65,
+        duration: 0.55,
         delay,
-        ease: [0.16, 1, 0.3, 1],
+        ease: ATELIER_EASE,
       }}
       className={className}
     >
       {children}
     </motion.div>
+  );
+}
+
+export function StaggerGroup({
+  children,
+  className = '',
+}: {
+  children: ReactNode;
+  className?: string;
+}) {
+  const prefersReduced = useReducedMotion();
+
+  if (prefersReduced) {
+    return <div className={className}>{children}</div>;
+  }
+
+  return (
+    <motion.div
+      initial="hidden"
+      whileInView="visible"
+      viewport={{ once: true, amount: 'some' }}
+      variants={{
+        hidden: {},
+        visible: {
+          transition: {
+            staggerChildren: 0.055,
+          },
+        },
+      }}
+      className={className}
+    >
+      {children}
+    </motion.div>
+  );
+}
+
+export function StaggerItem({
+  children,
+  className = '',
+}: {
+  children: ReactNode;
+  className?: string;
+}) {
+  const prefersReduced = useReducedMotion();
+
+  if (prefersReduced) {
+    return <div className={className}>{children}</div>;
+  }
+
+  return (
+    <motion.div
+      variants={{
+        hidden: { opacity: 0.92, y: 10 },
+        visible: {
+          opacity: 1,
+          y: 0,
+          transition: { duration: 0.45, ease: ATELIER_EASE },
+        },
+      }}
+      className={className}
+    >
+      {children}
+    </motion.div>
+  );
+}
+
+export function ParallaxAtelierFrame({
+  children,
+  className = '',
+}: {
+  children: ReactNode;
+  className?: string;
+}) {
+  const prefersReduced = useReducedMotion();
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const { scrollYProgress } = useScroll({
+    target: containerRef,
+    offset: ['start end', 'end start'],
+  });
+  const y = useTransform(scrollYProgress, [0, 1], [-10, 14]);
+  const frameY = useTransform(scrollYProgress, [0, 1], [8, -10]);
+
+  if (prefersReduced) {
+    return <div className={className}>{children}</div>;
+  }
+
+  return (
+    <div ref={containerRef} className={`relative ${className}`}>
+      <motion.div
+        style={{ y: frameY }}
+        className="hidden sm:block absolute -inset-3 rounded-2xl border border-[#CE8B73]/30 translate-x-2.5 translate-y-2.5 pointer-events-none"
+        aria-hidden="true"
+      />
+      <motion.div style={{ y }} className="relative">
+        {children}
+      </motion.div>
+    </div>
   );
 }
 
@@ -94,13 +198,16 @@ export function TiltShowcaseCard({
 
   function handleMove(e: MouseEvent<HTMLDivElement>) {
     if (prefersReduced || !ref.current) return;
+    if (typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches) {
+      return;
+    }
     const rect = ref.current.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return;
     const x = (e.clientX - rect.left) / rect.width - 0.5;
     const y = (e.clientY - rect.top) / rect.height - 0.5;
     setTilt({
-      rx: Number((-y * 4.5).toFixed(2)),
-      ry: Number((x * 4.5).toFixed(2)),
+      rx: Number((-y * 3.8).toFixed(2)),
+      ry: Number((x * 3.8).toFixed(2)),
       hovered: true,
     });
   }
@@ -117,10 +224,10 @@ export function TiltShowcaseCard({
       style={{
         transform: prefersReduced
           ? undefined
-          : `perspective(1000px) rotateX(${tilt.rx}deg) rotateY(${tilt.ry}deg) translateY(${tilt.hovered ? -3 : 0}px)`,
+          : `perspective(1100px) rotateX(${tilt.rx}deg) rotateY(${tilt.ry}deg) translateY(${tilt.hovered ? -3 : 0}px)`,
         transition: tilt.hovered
           ? 'transform 140ms cubic-bezier(0.16, 1, 0.3, 1)'
-          : 'transform 320ms cubic-bezier(0.16, 1, 0.3, 1)',
+          : 'transform 340ms cubic-bezier(0.16, 1, 0.3, 1)',
       }}
       className={`will-change-transform ${className}`}
     >
