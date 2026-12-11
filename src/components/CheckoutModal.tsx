@@ -1,38 +1,64 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { CheckCircle2, Printer, X } from 'lucide-react';
+import { CheckCircle2, Printer, Tag, X } from 'lucide-react';
 import {
   calculateCartTotals,
   formatBDT,
+  formatCartItemKey,
+  resolveColorHex,
   type CartItem,
   type CustomerPublic,
   type Language,
   type Order,
   type PaymentMethod,
+  type Product,
+  type PromoValidationResult,
   type ShippingZone,
   type SiteCMSConfig,
 } from '../lib/commerce';
+import type { AppAuthUser } from '../lib/supabaseClient';
+import {
+  isMockStoreActive,
+  placeOrderInSupabase,
+  validatePromoCodeForCheckout,
+} from '../lib/supabaseService';
 import { t } from '../lib/i18n';
+import { trackStoreEvent } from '../lib/metaTracking';
 import { ATELIER_EASE } from './MotionPrimitives';
+import { OrderStatusTimeline } from './OrderStatusTimeline';
+import { getTurnstileClientConfig, TurnstileWidget } from './TurnstileWidget';
 
 interface CheckoutModalProps {
   open: boolean;
   items: CartItem[];
+  products: Product[];
   cms: SiteCMSConfig;
   lang: Language;
   customer: CustomerPublic | null;
-  customerToken: string | null;
+  authUser: AppAuthUser | null;
   onClose: () => void;
   onOrderSuccess: (order: Order) => void;
+}
+
+function parseErrorMessage(err: unknown): string {
+  if (!(err instanceof Error)) return 'Order failed. Please try again.';
+  try {
+    const parsed = JSON.parse(err.message) as { error?: string };
+    if (parsed?.error) return parsed.error;
+  } catch {
+    // plain string
+  }
+  return err.message || 'Order failed. Please try again.';
 }
 
 export function CheckoutModal({
   open,
   items,
+  products,
   cms,
   lang,
   customer,
-  customerToken,
+  authUser,
   onClose,
   onOrderSuccess,
 }: CheckoutModalProps) {
@@ -45,9 +71,32 @@ export function CheckoutModal({
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cod');
   const [paymentRef, setPaymentRef] = useState('');
   const [notes, setNotes] = useState('');
+
+  // Promo code state
+  const [promoInput, setPromoInput] = useState('');
+  const [promoChecking, setPromoChecking] = useState(false);
+  const [appliedPromo, setAppliedPromo] = useState<PromoValidationResult | null>(null);
+  const [promoFeedback, setPromoFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [confirmedOrder, setConfirmedOrder] = useState<Order | null>(null);
+  const [turnstileToken, setTurnstileToken] = useState<string | undefined>(undefined);
+  const [turnstileResetSignal, setTurnstileResetSignal] = useState(0);
+  const idempotencyKeyRef = useRef<string>(
+    `idem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+  );
+
+  useEffect(() => {
+    idempotencyKeyRef.current = `idem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  }, [open, items, zone, paymentMethod, appliedPromo?.code]);
+
+  useEffect(() => {
+    if (!open) {
+      setTurnstileToken(undefined);
+      setTurnstileResetSignal((n) => n + 1);
+    }
+  }, [open]);
 
   useEffect(() => {
     if (customer) {
@@ -71,6 +120,26 @@ export function CheckoutModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, onClose]);
 
+  // Re-evaluate applied promo code whenever cart subtotal changes
+  const rawSubtotal = items.reduce((s, it) => s + it.unitPriceBDT * it.quantity, 0);
+  useEffect(() => {
+    if (!appliedPromo?.code) return;
+    let cancelled = false;
+    void validatePromoCodeForCheckout(appliedPromo.code, rawSubtotal).then((res) => {
+      if (cancelled) return;
+      if (res.valid) {
+        setAppliedPromo(res);
+        setPromoFeedback({ ok: true, text: lang === 'bn' ? res.messageBn : res.messageEn });
+      } else {
+        setAppliedPromo(null);
+        setPromoFeedback({ ok: false, text: lang === 'bn' ? res.messageBn : res.messageEn });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [rawSubtotal, appliedPromo?.code, lang]);
+
   const methods = cms.paymentConfig.methods;
   const availableMethods: PaymentMethod[] = (['cod', 'bkash', 'nagad', 'rocket', 'card'] as PaymentMethod[]).filter(
     (m) => methods?.[m]?.enabled
@@ -81,8 +150,40 @@ export function CheckoutModal({
     zone,
     cms.freeShippingThreshold,
     cms.dhakaDeliveryFee,
-    cms.outsideDhakaDeliveryFee
+    cms.outsideDhakaDeliveryFee,
+    appliedPromo?.valid ? appliedPromo.discountBDT : 0
   );
+
+  async function handleApplyPromo() {
+    const clean = promoInput.trim().toUpperCase();
+    if (!clean) return;
+    setPromoChecking(true);
+    setPromoFeedback(null);
+    try {
+      const result = await validatePromoCodeForCheckout(clean, rawSubtotal);
+      if (result.valid) {
+        setAppliedPromo(result);
+        setPromoFeedback({
+          ok: true,
+          text: lang === 'bn' ? result.messageBn : result.messageEn,
+        });
+      } else {
+        setAppliedPromo(null);
+        setPromoFeedback({
+          ok: false,
+          text: lang === 'bn' ? result.messageBn : result.messageEn,
+        });
+      }
+    } finally {
+      setPromoChecking(false);
+    }
+  }
+
+  function handleRemovePromo() {
+    setAppliedPromo(null);
+    setPromoInput('');
+    setPromoFeedback(null);
+  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -99,44 +200,79 @@ export function CheckoutModal({
       return;
     }
 
+    const mockActive = isMockStoreActive();
+    const { siteKey, missingSiteKeyInProd } = getTurnstileClientConfig();
+    if (!mockActive) {
+      if (missingSiteKeyInProd) {
+        setError(
+          lang === 'bn'
+            ? 'নিরাপত্তা যাচাইকরণ (Turnstile) কনফিগার করা হয়নি।'
+            : 'Security verification (Cloudflare Turnstile) is not configured for production.'
+        );
+        return;
+      }
+      if (siteKey && !turnstileToken) {
+        setError(
+          lang === 'bn'
+            ? 'অনুগ্রহ করে নিচের নিরাপত্তা যাচাইকরণ সম্পন্ন করুন।'
+            : 'Please complete the security verification check before placing your order.'
+        );
+        return;
+      }
+    }
+
     setSubmitting(true);
     try {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'FugluSPA',
-      };
-      if (customerToken) headers.Authorization = `Bearer ${customerToken}`;
-
-      const res = await fetch('/api/orders', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          customerName: name,
-          customerPhone: phone,
-          customerEmail: email,
-          city,
-          address,
-          shippingZone: zone,
-          paymentMethod,
-          paymentReference: paymentRef,
-          notes,
-          items: items.map((i) => ({
-            productId: i.productId,
-            variantId: i.variantId,
-            quantity: i.quantity,
-          })),
-        }),
+      const order = await placeOrderInSupabase({
+        customerUid: authUser?.uid || null,
+        customerName: name,
+        customerPhone: phone,
+        customerEmail: email,
+        address,
+        city,
+        shippingZone: zone,
+        paymentMethod,
+        paymentReference: paymentRef,
+        promoCode: appliedPromo?.valid ? appliedPromo.code : undefined,
+        notes,
+        idempotencyKey: idempotencyKeyRef.current,
+        turnstileToken,
+        subtotalBDT: totals.subtotalBDT,
+        deliveryFeeBDT: totals.deliveryFeeBDT,
+        totalBDT: totals.totalBDT,
+        items: items.map((i) => ({
+          productId: i.productId,
+          variantId: i.variantId,
+          ...(i.color ? { color: i.color } : {}),
+          quantity: i.quantity,
+          ...(i.promoPageId ? { promoPageId: i.promoPageId } : {}),
+        })),
+        products,
+        cms,
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not place order.');
-      }
-      setConfirmedOrder(data.order);
-      onOrderSuccess(data.order);
+
+      void trackStoreEvent({
+        eventName: 'Purchase',
+        valueBDT: order.totalBDT,
+        orderNumber: order.orderNumber,
+        contentIds: order.items.map((i) => i.productId),
+        contentName: order.items.map((i) => i.titleEn).join(', '),
+        userEmail: email,
+        userPhone: phone,
+        externalId: authUser?.uid,
+      });
+
+      setConfirmedOrder(order);
+      setAppliedPromo(null);
+      setPromoInput('');
+      setPromoFeedback(null);
+      onOrderSuccess(order);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Order failed.');
+      setError(parseErrorMessage(err));
     } finally {
       setSubmitting(false);
+      setTurnstileToken(undefined);
+      setTurnstileResetSignal((n) => n + 1);
     }
   }
 
@@ -156,7 +292,7 @@ export function CheckoutModal({
               onClose();
             }
           }}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/82 backdrop-blur-sm p-2 sm:p-4 overflow-y-auto"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#11110F]/82 backdrop-blur-md p-2 sm:p-4 overflow-y-auto"
           role="dialog"
           aria-modal="true"
           aria-label={t(lang, 'checkoutTitle')}
@@ -166,7 +302,7 @@ export function CheckoutModal({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 10, scale: 0.985 }}
             transition={{ duration: 0.26, ease: ATELIER_EASE }}
-            className="relative w-full max-w-3xl bg-[#121C1A] border border-[#F4EFE6]/15 rounded-xl p-5 sm:p-8 my-auto max-h-[94vh] overflow-y-auto atelier-card-shadow"
+            className="relative w-full max-w-3xl atelier-glass-modal rounded-2xl p-5 sm:p-8 my-auto max-h-[94vh] overflow-y-auto"
           >
             <button
               type="button"
@@ -175,24 +311,24 @@ export function CheckoutModal({
                 onClose();
               }}
               aria-label="Close checkout"
-              className="no-print absolute top-4 right-4 w-10 h-10 rounded-lg border border-[#F4EFE6]/15 text-[#A9A297] hover:text-[#F4EFE6] hover:border-[#CE8B73]/50 flex items-center justify-center transition-colors"
+              className="no-print absolute top-4 right-4 w-10 h-10 rounded-lg border border-[#F3EEE3]/18 text-[#9B9488] hover:text-[#F3EEE3] hover:border-[#C8A45D]/60 flex items-center justify-center transition-colors"
             >
               <X className="w-4 h-4" />
             </button>
 
             {confirmedOrder ? (
               <div className="space-y-6">
-                <div className="flex items-start gap-3.5 pb-5 border-b border-[#F4EFE6]/12 pr-10">
-                  <CheckCircle2 className="w-7 h-7 text-[#CE8B73] shrink-0 mt-0.5" />
+                <div className="flex items-start gap-3.5 pb-5 border-b border-[#F3EEE3]/12 pr-10">
+                  <CheckCircle2 className="w-7 h-7 text-[#C8A45D] shrink-0 mt-0.5" />
                   <div>
-                    <div className="text-[11px] uppercase tracking-[0.16em] text-[#CE8B73] font-sans-ui">
+                    <div className="text-[11px] uppercase tracking-[0.16em] text-[#C8A45D] font-sans-ui">
                       {lang === 'bn' ? cms.brandNameBn : cms.brandNameEn}
                     </div>
-                    <h2 className="font-display text-2xl sm:text-3xl font-semibold text-[#F4EFE6] mt-0.5">
+                    <h2 className="font-display text-2xl sm:text-3xl font-semibold text-[#F3EEE3] mt-0.5">
                       {t(lang, 'orderConfirmedTitle')}
                     </h2>
-                    <p className="text-xs sm:text-sm text-[#A9A297] mt-1">
-                      <span className="font-mono-num text-[#F4EFE6] font-medium">
+                    <p className="text-xs sm:text-sm text-[#9B9488] mt-1">
+                      <span className="font-mono-num text-[#F3EEE3] font-medium">
                         {confirmedOrder.orderNumber}
                       </span>
                       {' · '}
@@ -201,55 +337,72 @@ export function CheckoutModal({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm bg-[#0B1211] p-5 rounded-xl border border-[#F4EFE6]/10">
+                <div className="bg-[#11110F]/80 p-4 sm:p-5 rounded-xl border border-[#F3EEE3]/12">
+                  <OrderStatusTimeline status={confirmedOrder.status} lang={lang} surface="dark" />
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm bg-[#11110F]/80 p-5 rounded-xl border border-[#F3EEE3]/12">
                   <div className="space-y-1">
-                    <p className="text-[11px] uppercase tracking-wider text-[#A9A297]">
+                    <p className="text-[11px] uppercase tracking-wider text-[#9B9488]">
                       {lang === 'bn' ? 'ক্রেতার তথ্য' : 'Customer & Delivery'}
                     </p>
-                    <p className="font-medium text-[#F4EFE6]">{confirmedOrder.customerName}</p>
-                    <p className="font-mono-num text-xs text-[#A9A297]">
+                    <p className="font-medium text-[#F3EEE3]">{confirmedOrder.customerName}</p>
+                    <p className="font-mono-num text-xs text-[#9B9488]">
                       {confirmedOrder.customerPhone}
                     </p>
-                    <p className="text-xs text-[#A9A297] leading-relaxed">
+                    <p className="text-xs text-[#9B9488] leading-relaxed">
                       {confirmedOrder.address}, {confirmedOrder.city}
                     </p>
                   </div>
                   <div className="space-y-1">
-                    <p className="text-[11px] uppercase tracking-wider text-[#A9A297]">
+                    <p className="text-[11px] uppercase tracking-wider text-[#9B9488]">
                       {lang === 'bn' ? 'পেমেন্ট ও ভেরিফিকেশন' : 'Payment & Verification'}
                     </p>
-                    <p className="font-medium uppercase text-[#CE8B73]">
+                    <p className="font-medium uppercase text-[#C8A45D]">
                       {confirmedOrder.paymentMethod}
                     </p>
                     {confirmedOrder.paymentReference && (
-                      <p className="font-mono-num text-xs text-[#A9A297]">
+                      <p className="font-mono-num text-xs text-[#9B9488]">
                         Ref: {confirmedOrder.paymentReference}
                       </p>
                     )}
-                    <p className="text-xs text-[#F4EFE6]">
+                    <p className="text-xs text-[#F3EEE3]">
                       Order: {confirmedOrder.status} · Payment:{' '}
                       {confirmedOrder.paymentVerificationStatus || 'pending_cod'}
                     </p>
                   </div>
                 </div>
 
-                <div className="border border-[#F4EFE6]/12 rounded-xl overflow-hidden">
+                <div className="border border-[#F3EEE3]/12 rounded-xl overflow-hidden">
                   <table className="w-full text-sm">
-                    <thead className="bg-[#0B1211] text-[11px] uppercase tracking-wider text-[#A9A297]">
+                    <thead className="bg-[#11110F] text-[11px] uppercase tracking-wider text-[#9B9488]">
                       <tr>
                         <th className="text-left px-4 py-3">Item</th>
                         <th className="text-right px-4 py-3">Qty</th>
                         <th className="text-right px-4 py-3">Amount</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[#F4EFE6]/10">
+                    <tbody className="divide-y divide-[#F3EEE3]/10">
                       {confirmedOrder.items.map((it, idx) => (
                         <tr key={idx}>
                           <td className="px-4 py-3">
-                            <div className="text-[#F4EFE6]">
+                            <div className="text-[#F3EEE3]">
                               {lang === 'bn' ? it.titleBn : it.titleEn}
                             </div>
-                            <div className="text-xs text-[#A9A297]">{it.variantLabel}</div>
+                            <div className="text-xs text-[#9B9488] flex flex-wrap items-center gap-2 mt-0.5">
+                              <span>{it.variantLabel}</span>
+                              {it.color && (
+                                <span className="inline-flex items-center gap-1 text-[#DFBE7B]">
+                                  <span
+                                    className="w-2.5 h-2.5 rounded-full border border-[#F3EEE3]/35 inline-block"
+                                    style={{
+                                      backgroundColor: it.colorHex || resolveColorHex(it.color),
+                                    }}
+                                  />
+                                  <span>{lang === 'bn' && it.colorBn ? it.colorBn : it.color}</span>
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="px-4 py-3 text-right font-mono-num">{it.quantity}</td>
                           <td className="px-4 py-3 text-right font-mono-num">
@@ -259,20 +412,29 @@ export function CheckoutModal({
                       ))}
                     </tbody>
                   </table>
-                  <div className="bg-[#0B1211] px-4 py-3.5 border-t border-[#F4EFE6]/10 flex flex-col items-end gap-1 text-sm">
-                    <div className="text-[#A9A297] text-xs">
+                  <div className="bg-[#11110F] px-4 py-3.5 border-t border-[#F3EEE3]/12 flex flex-col items-end gap-1 text-sm">
+                    <div className="text-[#9B9488] text-xs">
                       {t(lang, 'subtotal')}:{' '}
-                      <span className="font-mono-num text-[#F4EFE6]">
+                      <span className="font-mono-num text-[#F3EEE3]">
                         {formatBDT(confirmedOrder.subtotalBDT, lang)}
                       </span>
                     </div>
-                    <div className="text-[#A9A297] text-xs">
+                    {confirmedOrder.discountBDT && confirmedOrder.discountBDT > 0 ? (
+                      <div className="text-[#C8A45D] text-xs">
+                        {t(lang, 'discount')}{' '}
+                        {confirmedOrder.promoCode ? `(${confirmedOrder.promoCode})` : ''}:{' '}
+                        <span className="font-mono-num">
+                          -{formatBDT(confirmedOrder.discountBDT, lang)}
+                        </span>
+                      </div>
+                    ) : null}
+                    <div className="text-[#9B9488] text-xs">
                       {t(lang, 'deliveryFee')}:{' '}
-                      <span className="font-mono-num text-[#F4EFE6]">
+                      <span className="font-mono-num text-[#F3EEE3]">
                         {formatBDT(confirmedOrder.deliveryFeeBDT, lang)}
                       </span>
                     </div>
-                    <div className="text-base font-semibold text-[#CE8B73] pt-1">
+                    <div className="text-base font-semibold text-[#C8A45D] pt-1">
                       {t(lang, 'total')}:{' '}
                       <span className="font-mono-num">{formatBDT(confirmedOrder.totalBDT, lang)}</span>
                     </div>
@@ -283,9 +445,9 @@ export function CheckoutModal({
                   <button
                     type="button"
                     onClick={() => window.print()}
-                    className="atelier-btn-secondary px-4 py-2.5 text-sm flex items-center gap-2"
+                    className="atelier-btn-secondary-dark px-4 py-2.5 text-sm flex items-center gap-2"
                   >
-                    <Printer className="w-4 h-4 text-[#CE8B73]" />
+                    <Printer className="w-4 h-4 text-[#C8A45D]" />
                     <span>{t(lang, 'printInvoice')}</span>
                   </button>
                   <button
@@ -302,16 +464,16 @@ export function CheckoutModal({
               </div>
             ) : (
               <form onSubmit={handleSubmit} className="space-y-6">
-                <div className="pr-10 border-b border-[#F4EFE6]/10 pb-4">
-                  <div className="text-[11px] uppercase tracking-[0.16em] text-[#CE8B73] font-sans-ui">
+                <div className="pr-10 border-b border-[#F3EEE3]/12 pb-4">
+                  <div className="text-[11px] uppercase tracking-[0.16em] text-[#C8A45D] font-sans-ui">
                     {lang === 'bn' ? cms.brandNameBn : cms.brandNameEn}
                   </div>
-                  <h2 className="font-display text-2xl sm:text-3xl font-semibold text-[#F4EFE6] mt-0.5">
+                  <h2 className="font-display text-2xl sm:text-3xl font-semibold text-[#F3EEE3] mt-0.5">
                     {t(lang, 'checkoutTitle')}
                   </h2>
-                  <p className="text-xs text-[#A9A297] mt-1">
+                  <p className="text-xs text-[#9B9488] mt-1">
                     {lang === 'bn'
-                      ? 'ঢাকায় ২৪–৪৮ ঘণ্টায় ও সারাদেশে ২–৪ দিনে ডেলিভারি'
+                      ? 'ঢাকায় ২৪–৪৮ ঘণ্টায় ও সারাদেশে ২–৪ দিনে ডেলিভারি'
                       : '24–48h Dhaka delivery · 2–4 working days nationwide'}
                   </p>
                 </div>
@@ -322,23 +484,38 @@ export function CheckoutModal({
                   </div>
                 )}
 
-                {/* Compact Itemized Order Preview */}
                 {items.length > 0 && (
-                  <div className="p-4 rounded-xl bg-[#0B1211] border border-[#F4EFE6]/10 space-y-2">
-                    <div className="text-[11px] uppercase tracking-wider text-[#A9A297] flex items-center justify-between">
+                  <div className="p-4 rounded-xl bg-[#11110F]/80 border border-[#F3EEE3]/12 space-y-2">
+                    <div className="text-[11px] uppercase tracking-wider text-[#9B9488] flex items-center justify-between">
                       <span>{lang === 'bn' ? 'অর্ডার সামারি' : 'Order Items'}</span>
-                      <span className="font-mono-num text-[#CE8B73]">{totals.itemCount}</span>
+                      <span className="font-mono-num text-[#C8A45D]">{totals.itemCount}</span>
                     </div>
-                    <div className="divide-y divide-[#F4EFE6]/8 text-xs">
+                    <div className="divide-y divide-[#F3EEE3]/10 text-xs">
                       {items.map((it) => (
                         <div
-                          key={`${it.productId}-${it.variantId}`}
+                          key={formatCartItemKey(it.productId, it.variantId, it.color)}
                           className="py-1.5 flex items-center justify-between gap-3"
                         >
-                          <span className="text-[#F4EFE6]/90 truncate">
-                            {lang === 'bn' ? it.titleBn : it.titleEn} ({lang === 'bn' ? it.variantLabelBn : it.variantLabelEn}) × {it.quantity}
+                          <span className="text-[#F3EEE3]/90 truncate flex items-center gap-1.5">
+                            <span className="truncate">
+                              {lang === 'bn' ? it.titleBn : it.titleEn} (
+                              {lang === 'bn' ? it.variantLabelBn : it.variantLabelEn})
+                            </span>
+                            {it.color && (
+                              <span className="inline-flex items-center gap-1 text-[#DFBE7B] shrink-0">
+                                ·
+                                <span
+                                  className="w-2 h-2 rounded-full border border-[#F3EEE3]/35 inline-block"
+                                  style={{
+                                    backgroundColor: it.colorHex || resolveColorHex(it.color),
+                                  }}
+                                />
+                                <span>{lang === 'bn' && it.colorBn ? it.colorBn : it.color}</span>
+                              </span>
+                            )}
+                            <span className="shrink-0">× {it.quantity}</span>
                           </span>
-                          <span className="font-mono-num text-[#CE8B73] shrink-0">
+                          <span className="font-mono-num text-[#C8A45D] shrink-0">
                             {formatBDT(it.unitPriceBDT * it.quantity, lang)}
                           </span>
                         </div>
@@ -347,14 +524,13 @@ export function CheckoutModal({
                   </div>
                 )}
 
-                {/* 01. Delivery Information */}
                 <div className="space-y-3">
-                  <div className="text-xs font-medium text-[#CE8B73]">
+                  <div className="text-xs font-medium text-[#C8A45D]">
                     01 · {lang === 'bn' ? 'ডেলিভারি তথ্য' : 'Delivery Details'}
                   </div>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <div>
-                      <label className="block text-xs text-[#A9A297] mb-1.5" htmlFor="chk-name">
+                      <label className="block text-xs text-[#9B9488] mb-1.5" htmlFor="chk-name">
                         {t(lang, 'fullName')}
                       </label>
                       <input
@@ -362,11 +538,11 @@ export function CheckoutModal({
                         required
                         value={name}
                         onChange={(e) => setName(e.target.value)}
-                        className="atelier-input w-full px-3.5 py-2.5 text-sm"
+                        className="atelier-input-dark w-full px-3.5 py-2.5 text-sm"
                       />
                     </div>
                     <div>
-                      <label className="block text-xs text-[#A9A297] mb-1.5" htmlFor="chk-phone">
+                      <label className="block text-xs text-[#9B9488] mb-1.5" htmlFor="chk-phone">
                         {t(lang, 'phone')}
                       </label>
                       <input
@@ -374,11 +550,11 @@ export function CheckoutModal({
                         required
                         value={phone}
                         onChange={(e) => setPhone(e.target.value)}
-                        className="atelier-input w-full px-3.5 py-2.5 text-sm font-mono-num"
+                        className="atelier-input-dark w-full px-3.5 py-2.5 text-sm font-mono-num"
                       />
                     </div>
                     <div>
-                      <label className="block text-xs text-[#A9A297] mb-1.5" htmlFor="chk-email">
+                      <label className="block text-xs text-[#9B9488] mb-1.5" htmlFor="chk-email">
                         {t(lang, 'emailOptional')}
                       </label>
                       <input
@@ -386,11 +562,11 @@ export function CheckoutModal({
                         type="email"
                         value={email}
                         onChange={(e) => setEmail(e.target.value)}
-                        className="atelier-input w-full px-3.5 py-2.5 text-sm"
+                        className="atelier-input-dark w-full px-3.5 py-2.5 text-sm"
                       />
                     </div>
                     <div>
-                      <label className="block text-xs text-[#A9A297] mb-1.5" htmlFor="chk-city">
+                      <label className="block text-xs text-[#9B9488] mb-1.5" htmlFor="chk-city">
                         {t(lang, 'city')}
                       </label>
                       <input
@@ -398,11 +574,11 @@ export function CheckoutModal({
                         required
                         value={city}
                         onChange={(e) => setCity(e.target.value)}
-                        className="atelier-input w-full px-3.5 py-2.5 text-sm"
+                        className="atelier-input-dark w-full px-3.5 py-2.5 text-sm"
                       />
                     </div>
                     <div className="md:col-span-2">
-                      <label className="block text-xs text-[#A9A297] mb-1.5" htmlFor="chk-address">
+                      <label className="block text-xs text-[#9B9488] mb-1.5" htmlFor="chk-address">
                         {t(lang, 'address')}
                       </label>
                       <input
@@ -410,15 +586,14 @@ export function CheckoutModal({
                         required
                         value={address}
                         onChange={(e) => setAddress(e.target.value)}
-                        className="atelier-input w-full px-3.5 py-2.5 text-sm"
+                        className="atelier-input-dark w-full px-3.5 py-2.5 text-sm"
                       />
                     </div>
                   </div>
                 </div>
 
-                {/* 02. Shipping Zone */}
                 <div className="space-y-2.5">
-                  <div className="text-xs font-medium text-[#CE8B73]">
+                  <div className="text-xs font-medium text-[#C8A45D]">
                     02 · {t(lang, 'shippingZone')}
                   </div>
                   <div className="grid grid-cols-2 gap-3">
@@ -427,12 +602,12 @@ export function CheckoutModal({
                       onClick={() => setZone('dhaka')}
                       className={`p-3.5 rounded-lg border text-left text-sm transition-colors ${
                         zone === 'dhaka'
-                          ? 'border-[#CE8B73] bg-[#CE8B73]/12 text-[#F4EFE6]'
-                          : 'border-[#F4EFE6]/15 bg-[#0B1211] text-[#A9A297] hover:text-[#F4EFE6]'
+                          ? 'border-[#C8A45D] bg-[#C8A45D]/14 text-[#F3EEE3]'
+                          : 'border-[#F3EEE3]/15 bg-[#11110F] text-[#9B9488] hover:text-[#F3EEE3]'
                       }`}
                     >
                       <div className="font-medium">{t(lang, 'dhakaInside')}</div>
-                      <div className="font-mono-num text-xs text-[#CE8B73] mt-0.5">
+                      <div className="font-mono-num text-xs text-[#C8A45D] mt-0.5">
                         {formatBDT(cms.dhakaDeliveryFee, lang)}
                       </div>
                     </button>
@@ -441,21 +616,20 @@ export function CheckoutModal({
                       onClick={() => setZone('outside_dhaka')}
                       className={`p-3.5 rounded-lg border text-left text-sm transition-colors ${
                         zone === 'outside_dhaka'
-                          ? 'border-[#CE8B73] bg-[#CE8B73]/12 text-[#F4EFE6]'
-                          : 'border-[#F4EFE6]/15 bg-[#0B1211] text-[#A9A297] hover:text-[#F4EFE6]'
+                          ? 'border-[#C8A45D] bg-[#C8A45D]/14 text-[#F3EEE3]'
+                          : 'border-[#F3EEE3]/15 bg-[#11110F] text-[#9B9488] hover:text-[#F3EEE3]'
                       }`}
                     >
                       <div className="font-medium">{t(lang, 'dhakaOutside')}</div>
-                      <div className="font-mono-num text-xs text-[#CE8B73] mt-0.5">
+                      <div className="font-mono-num text-xs text-[#C8A45D] mt-0.5">
                         {formatBDT(cms.outsideDhakaDeliveryFee, lang)}
                       </div>
                     </button>
                   </div>
                 </div>
 
-                {/* 03. Payment Method */}
                 <div className="space-y-3">
-                  <div className="text-xs font-medium text-[#CE8B73]">
+                  <div className="text-xs font-medium text-[#C8A45D]">
                     03 · {t(lang, 'paymentMethod')}
                   </div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
@@ -468,8 +642,8 @@ export function CheckoutModal({
                           onClick={() => setPaymentMethod(m)}
                           className={`p-3 rounded-lg border text-xs font-medium transition-colors ${
                             paymentMethod === m
-                              ? 'border-[#CE8B73] bg-[#CE8B73]/15 text-[#F4EFE6]'
-                              : 'border-[#F4EFE6]/15 bg-[#0B1211] text-[#A9A297] hover:text-[#F4EFE6]'
+                              ? 'border-[#C8A45D] bg-[#C8A45D]/16 text-[#F3EEE3]'
+                              : 'border-[#F3EEE3]/15 bg-[#11110F] text-[#9B9488] hover:text-[#F3EEE3]'
                           }`}
                         >
                           {lang === 'bn' ? s.displayNameBn : s.displayNameEn}
@@ -479,19 +653,19 @@ export function CheckoutModal({
                   </div>
 
                   {activeSetting && (
-                    <div className="p-4 rounded-xl bg-[#0B1211] border border-[#CE8B73]/30 space-y-2.5 text-xs">
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-[#A9A297]">
+                    <div className="p-4 rounded-xl bg-[#11110F] border border-[#C8A45D]/30 space-y-2.5 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[#9B9488]">
                         <span>
                           {lang === 'bn' ? activeSetting.instructionsBn : activeSetting.instructionsEn}
                         </span>
-                        <span className="font-mono-num text-[#CE8B73]">
+                        <span className="font-mono-num text-[#C8A45D]">
                           {activeSetting.apiConnectionStatus === 'manual_only'
                             ? lang === 'bn'
-                              ? 'ম্যানুয়াল ভেরিফিকেশন'
+                              ? 'ম্যানুয়াল ভেরিফিকেশন'
                               : 'Manual Verification'
                             : activeSetting.apiConnectionStatus === 'not_configured'
                               ? lang === 'bn'
-                                ? 'API সংযুক্ত নয়'
+                                ? 'API সংযুক্ত নয়'
                                 : 'API Not Configured'
                               : activeSetting.environmentMode.toUpperCase()}
                         </span>
@@ -501,17 +675,17 @@ export function CheckoutModal({
                         paymentMethod === 'nagad' ||
                         paymentMethod === 'rocket') && (
                         <>
-                          <p className="text-[#F4EFE6]">
+                          <p className="text-[#F3EEE3]">
                             {paymentMethod.toUpperCase()} Account:{' '}
-                            <span className="font-mono-num text-[#CE8B73] font-medium">
+                            <span className="font-mono-num text-[#C8A45D] font-medium">
                               {activeSetting.accountNumber ||
                                 (lang === 'bn'
-                                  ? 'অ্যাডমিন CMS-এ নম্বর সেট করা হয়নি'
+                                  ? 'অ্যাডমিন CMS-এ নম্বর সেট করা হয়নি'
                                   : 'Account number not configured in Admin CMS')}
                             </span>
                           </p>
                           <div>
-                            <label className="block text-[#A9A297] mb-1" htmlFor="chk-payref">
+                            <label className="block text-[#9B9488] mb-1" htmlFor="chk-payref">
                               {t(lang, 'paymentRefLabel')}
                             </label>
                             <input
@@ -520,7 +694,7 @@ export function CheckoutModal({
                               value={paymentRef}
                               onChange={(e) => setPaymentRef(e.target.value)}
                               placeholder="e.g. TRX8A412K"
-                              className="atelier-input w-full px-3 py-2 text-xs font-mono-num"
+                              className="atelier-input-dark w-full px-3 py-2 text-xs font-mono-num"
                             />
                           </div>
                         </>
@@ -529,32 +703,95 @@ export function CheckoutModal({
                   )}
                 </div>
 
+                {/* Promo Code Section */}
+                <div className="space-y-2.5 p-4 rounded-xl bg-[#11110F]/80 border border-[#F3EEE3]/12">
+                  <label
+                    htmlFor="chk-promo"
+                    className="flex items-center gap-2 text-xs font-medium text-[#C8A45D]"
+                  >
+                    <Tag className="w-3.5 h-3.5" />
+                    <span>{t(lang, 'promoCodeLabel')}</span>
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      id="chk-promo"
+                      value={promoInput}
+                      onChange={(e) => setPromoInput(e.target.value.toUpperCase())}
+                      placeholder={t(lang, 'promoCodePlaceholder')}
+                      disabled={Boolean(appliedPromo?.valid)}
+                      className="atelier-input-dark flex-1 px-3 py-2 text-xs font-mono-num uppercase"
+                    />
+                    {appliedPromo?.valid ? (
+                      <button
+                        type="button"
+                        onClick={handleRemovePromo}
+                        className="atelier-btn-secondary-dark px-4 py-2 text-xs whitespace-nowrap"
+                      >
+                        {t(lang, 'removePromo')}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={promoChecking || !promoInput.trim()}
+                        onClick={handleApplyPromo}
+                        className="atelier-btn-secondary-dark px-4 py-2 text-xs disabled:opacity-40 whitespace-nowrap"
+                      >
+                        {promoChecking ? '...' : t(lang, 'applyPromo')}
+                      </button>
+                    )}
+                  </div>
+                  {promoFeedback && (
+                    <p
+                      className={`text-xs ${
+                        promoFeedback.ok ? 'text-[#C8A45D]' : 'text-red-300'
+                      }`}
+                    >
+                      {promoFeedback.text}
+                    </p>
+                  )}
+                </div>
+
                 <div>
-                  <label className="block text-xs text-[#A9A297] mb-1.5" htmlFor="chk-notes">
+                  <label className="block text-xs text-[#9B9488] mb-1.5" htmlFor="chk-notes">
                     {lang === 'bn' ? 'অতিরিক্ত নির্দেশনা (ঐচ্ছিক)' : 'Delivery Notes (Optional)'}
                   </label>
                   <input
                     id="chk-notes"
                     value={notes}
                     onChange={(e) => setNotes(e.target.value)}
-                    className="atelier-input w-full px-3.5 py-2.5 text-xs"
+                    className="atelier-input-dark w-full px-3.5 py-2.5 text-xs"
                   />
                 </div>
 
-                {/* Summary & Submit */}
-                <div className="pt-4 border-t border-[#F4EFE6]/12 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <TurnstileWidget
+                  lang={lang}
+                  surface="dark"
+                  disabled={isMockStoreActive()}
+                  resetSignal={turnstileResetSignal}
+                  onTokenChange={setTurnstileToken}
+                />
+
+                <div className="pt-4 border-t border-[#F3EEE3]/12 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div className="text-sm space-y-0.5">
-                    <div className="text-xs text-[#A9A297]">
+                    <div className="text-xs text-[#9B9488]">
                       {t(lang, 'subtotal')}:{' '}
-                      <span className="font-mono-num text-[#F4EFE6]">
+                      <span className="font-mono-num text-[#F3EEE3]">
                         {formatBDT(totals.subtotalBDT, lang)}
                       </span>{' '}
+                      {totals.discountBDT > 0 && (
+                        <>
+                          · {t(lang, 'discount')}:{' '}
+                          <span className="font-mono-num text-[#C8A45D]">
+                            -{formatBDT(totals.discountBDT, lang)}
+                          </span>{' '}
+                        </>
+                      )}
                       · {t(lang, 'deliveryFee')}:{' '}
-                      <span className="font-mono-num text-[#F4EFE6]">
+                      <span className="font-mono-num text-[#F3EEE3]">
                         {formatBDT(totals.deliveryFeeBDT, lang)}
                       </span>
                     </div>
-                    <div className="text-lg font-semibold text-[#CE8B73]">
+                    <div className="text-lg font-semibold text-[#C8A45D]">
                       {t(lang, 'total')}:{' '}
                       <span className="font-mono-num">{formatBDT(totals.totalBDT, lang)}</span>
                     </div>

@@ -9,6 +9,13 @@ export type PaymentVerificationStatus =
   | 'gateway_not_integrated'
   | 'verified';
 
+export interface ProductColorOption {
+  name: string;
+  nameBn?: string;
+  hex?: string;
+  images: string[];
+}
+
 export interface ProductVariant {
   id: string;
   labelBn: string;
@@ -16,11 +23,17 @@ export interface ProductVariant {
   sku: string;
   stock: number;
   priceDeltaBDT?: number;
+  size?: string;
+  color?: string;
+  colorBn?: string;
+  colorHex?: string;
 }
 
 export interface Category {
   id: string;
   slug: string;
+  parentId?: string | null;
+  level?: number;
   nameBn: string;
   nameEn: string;
   descriptionBn: string;
@@ -28,11 +41,13 @@ export interface Category {
   imageUrl: string;
   sortOrder: number;
   isActive: boolean;
+  isCore?: boolean;
 }
 
 export interface Product {
   id: string;
   categoryId: string;
+  subcategoryId?: string;
   slug: string;
   titleBn: string;
   titleEn: string;
@@ -46,22 +61,57 @@ export interface Product {
   images: string[];
   promoVideoUrl?: string;
   variants: ProductVariant[];
+  sizes?: string[];
+  colors?: string[];
+  colorOptions?: ProductColorOption[];
   featured: boolean;
   isActive: boolean;
   seoTitle?: string;
   seoDescription?: string;
+  tags?: string[];
+  createdAt?: string;
 }
 
 export interface CartItem {
   productId: string;
   variantId: string;
+  promoPageId?: string;
   titleBn: string;
   titleEn: string;
   variantLabelBn: string;
   variantLabelEn: string;
+  color?: string;
+  colorBn?: string;
+  colorHex?: string;
+  size?: string;
   imageUrl: string;
   unitPriceBDT: number;
   quantity: number;
+}
+
+export interface PromoCode {
+  id: string;
+  code: string;
+  descriptionBn: string;
+  descriptionEn: string;
+  discountPercent: number;
+  minOrderBDT: number;
+  maxDiscountBDT?: number;
+  startsAt: string;
+  expiresAt: string;
+  usageLimit?: number;
+  usedCount: number;
+  isActive: boolean;
+  createdAt?: string;
+}
+
+export interface PromoValidationResult {
+  valid: boolean;
+  code: string;
+  discountPercent: number;
+  discountBDT: number;
+  messageBn: string;
+  messageEn: string;
 }
 
 export interface FAQItem {
@@ -126,6 +176,8 @@ export interface SiteCMSConfig {
   brandNameBn: string;
   logoText: string;
   logoImageUrl: string;
+  taglineEn: string;
+  taglineBn: string;
   announcementBn: string;
   announcementEn: string;
   heroTitleBn: string;
@@ -134,11 +186,25 @@ export interface SiteCMSConfig {
   heroSubtitleEn: string;
   heroCtaBn: string;
   heroCtaEn: string;
+  heroSecondaryCtaBn: string;
+  heroSecondaryCtaEn: string;
   heroImageUrl: string;
+  featuredCategoriesTitleBn: string;
+  featuredCategoriesTitleEn: string;
+  featuredCategoriesSubtitleBn: string;
+  featuredCategoriesSubtitleEn: string;
+  featuredProductsTitleBn: string;
+  featuredProductsTitleEn: string;
+  featuredProductsSubtitleBn: string;
+  featuredProductsSubtitleEn: string;
+  storyEyebrowBn: string;
+  storyEyebrowEn: string;
   storyTitleBn: string;
   storyTitleEn: string;
   storyBodyBn: string;
   storyBodyEn: string;
+  footerTaglineBn: string;
+  footerTaglineEn: string;
   dhakaDeliveryFee: number;
   outsideDhakaDeliveryFee: number;
   freeShippingThreshold: number;
@@ -152,6 +218,10 @@ export interface SiteCMSConfig {
   pages: {
     aboutBn: string;
     aboutEn: string;
+    shippingPolicyBn: string;
+    shippingPolicyEn: string;
+    returnsPolicyBn: string;
+    returnsPolicyEn: string;
     contactEmail: string;
     contactPhone: string;
     contactAddressBn: string;
@@ -164,12 +234,24 @@ export interface SiteCMSConfig {
   };
 }
 
+export interface CmsVersionEntry {
+  id: string;
+  label: string;
+  savedAt: string;
+  savedBy: string;
+  cms: SiteCMSConfig;
+}
+
 export interface OrderItem {
   productId: string;
   variantId: string;
   titleBn: string;
   titleEn: string;
   variantLabel: string;
+  color?: string;
+  colorBn?: string;
+  colorHex?: string;
+  size?: string;
   sku: string;
   unitPriceBDT: number;
   quantity: number;
@@ -179,6 +261,7 @@ export interface Order {
   id: string;
   orderNumber: string;
   customerId?: string;
+  customerUid?: string | null;
   customerName: string;
   customerPhone: string;
   customerEmail?: string;
@@ -187,6 +270,8 @@ export interface Order {
   shippingZone: ShippingZone;
   items: OrderItem[];
   subtotalBDT: number;
+  discountBDT?: number;
+  promoCode?: string;
   deliveryFeeBDT: number;
   totalBDT: number;
   paymentMethod: PaymentMethod;
@@ -197,8 +282,35 @@ export interface Order {
   createdAt: string;
 }
 
+export interface OrderTrackingItemSummary {
+  titleBn: string;
+  titleEn: string;
+  variantLabel: string;
+  color?: string;
+  colorHex?: string;
+  size?: string;
+  quantity: number;
+}
+
+export interface OrderTrackingSummary {
+  orderNumber: string;
+  status: OrderStatus;
+  paymentMethod: PaymentMethod;
+  paymentVerificationStatus: PaymentVerificationStatus;
+  city: string;
+  itemCount: number;
+  items?: OrderTrackingItemSummary[];
+  subtotalBDT: number;
+  discountBDT?: number;
+  promoCode?: string;
+  deliveryFeeBDT: number;
+  totalBDT: number;
+  createdAt: string;
+}
+
 export interface CustomerPublic {
   id: string;
+  uid?: string;
   name: string;
   email: string;
   phone: string;
@@ -207,13 +319,71 @@ export interface CustomerPublic {
   createdAt: string;
 }
 
-export interface ContactInquiry {
+export interface SupportTicket {
   id: string;
-  name: string;
-  contact: string;
-  message: string;
-  status: 'new' | 'reviewed' | 'resolved';
+  source: 'agent_b' | 'contact_form';
+  customerUid?: string | null;
+  customerName: string;
+  customerContact: string;
+  orderNumber?: string;
+  question: string;
+  agentReplySummary?: string;
+  status: 'open' | 'in_progress' | 'resolved';
   createdAt: string;
+}
+
+export interface AnalyticsEventRecord {
+  id: string;
+  visitorId: string;
+  sessionId: string;
+  eventType: 'page_view' | 'session_start';
+  path: string;
+  createdAt: string;
+}
+
+export interface AnalyticsTrafficSummary {
+  totalVisitors: number;
+  totalSessions: number;
+  totalPageViews: number;
+  todayVisitors: number;
+  todaySessions: number;
+  todayPageViews: number;
+}
+
+export interface PagedResult<T> {
+  rows: T[];
+  total: number;
+  page: number;
+  limit: number;
+}
+
+export interface AdminOrderAnalyticsReport {
+  totalOrders: number;
+  totalRevenue: number;
+  todayOrders: number;
+  todayPending: number;
+  todayConfirmed: number;
+  todayRevenue: number;
+  monthlyOrders: number;
+  monthlyPending: number;
+  monthlyDelivered: number;
+  monthlyRevenue: number;
+  inTransitCount: number;
+  totalCustomers: number;
+  newCustomersInRange: number;
+  rangeTotalOrders: number;
+  rangeNonCancelledOrders: number;
+  rangeRevenue: number;
+  rangeDiscounts: number;
+  statusBreakdown: Record<OrderStatus, number>;
+  dailySeries: Array<{ day: string; orders: number; revenue: number }>;
+  topProducts: Array<{
+    productId: string;
+    titleBn: string;
+    titleEn: string;
+    units: number;
+    revenue: number;
+  }>;
 }
 
 export interface TrackingConfig {
@@ -225,50 +395,6 @@ export interface TrackingConfig {
   tiktokPixelId: string;
   tiktokAdsEnabled: boolean;
   ga4MeasurementId: string;
-}
-
-export interface TrackingEvent {
-  id: string;
-  eventName: 'PageView' | 'ViewContent' | 'AddToCart' | 'InitiateCheckout' | 'Purchase' | 'Lead';
-  platform: 'Meta Pixel + CAPI' | 'GTM / Stape SS' | 'TikTok Events';
-  valueBDT?: number;
-  orderNumber?: string;
-  metadata?: string;
-  timestamp: string;
-}
-
-export type AIProviderType =
-  | 'gemini'
-  | 'openai-compatible'
-  | 'self-hosted-llm'
-  | 'anthropic-compatible'
-  | 'custom-webhook';
-
-export interface AIProviderConfig {
-  tenantId: string;
-  activeProvider: AIProviderType;
-  providerDisplayName: string;
-  modelName: string;
-  baseUrl: string;
-  mcpServerUrl?: string;
-  envSecretVarName: string;
-  timeoutMs: number;
-  maxRetries: number;
-  dailyRequestLimit: number;
-  requestsToday: number;
-  tokensUsedToday: number;
-  lastUsageDate: string;
-  connectionStatus: 'untested' | 'connected' | 'error';
-  lastTestedAt?: string;
-  lastTestError?: string;
-  systemInstructionBn: string;
-  systemInstructionEn: string;
-  features: {
-    autoReply: boolean;
-    stockAssistant: boolean;
-    imageStudio: boolean;
-    promoVideoStudio: boolean;
-  };
 }
 
 export type AgentPermissionKey =
@@ -313,30 +439,6 @@ export interface AgentPlatformConfig {
   };
 }
 
-export interface AgentAuditLogEntry {
-  id: string;
-  tenantId: string;
-  agentIdentity: 'agent_a_website_manager' | 'agent_b_customer_service' | 'admin_manual';
-  action: string;
-  targetResource: string;
-  timestamp: string;
-  result: 'success' | 'denied' | 'pending_approval' | 'error';
-  approvalStatus: 'not_required' | 'pending' | 'approved' | 'rejected';
-  details?: string;
-}
-
-export interface AgentPendingApproval {
-  id: string;
-  tenantId: string;
-  toolName: string;
-  summary: string;
-  args: Record<string, unknown>;
-  requestedBy: string;
-  createdAt: string;
-  status: 'pending' | 'approved' | 'rejected';
-  resolvedAt?: string;
-}
-
 export function calculateShippingFee(
   zone: ShippingZone,
   subtotalBDT: number,
@@ -356,22 +458,131 @@ export function calculateCartTotals(
   zone: ShippingZone,
   freeShippingThresholdBDT: number,
   dhakaFee = 70,
-  outsideDhakaFee = 130
+  outsideDhakaFee = 130,
+  discountBDT = 0
 ) {
   const itemCount = items.reduce((sum, item) => sum + Math.max(0, item.quantity), 0);
   const subtotalBDT = items.reduce(
     (sum, item) => sum + Math.max(0, item.unitPriceBDT) * Math.max(0, item.quantity),
     0
   );
+  const clampedDiscountBDT = Math.min(subtotalBDT, Math.max(0, Math.round(discountBDT)));
+  const discountedSubtotalBDT = Math.max(0, subtotalBDT - clampedDiscountBDT);
   const deliveryFeeBDT = calculateShippingFee(
     zone,
-    subtotalBDT,
+    discountedSubtotalBDT,
     freeShippingThresholdBDT,
     dhakaFee,
     outsideDhakaFee
   );
-  const totalBDT = subtotalBDT + deliveryFeeBDT;
-  return { itemCount, subtotalBDT, deliveryFeeBDT, totalBDT };
+  const totalBDT = discountedSubtotalBDT + deliveryFeeBDT;
+  return {
+    itemCount,
+    subtotalBDT,
+    discountBDT: clampedDiscountBDT,
+    deliveryFeeBDT,
+    totalBDT,
+  };
+}
+
+export function evaluatePromoCode(
+  promo: PromoCode | undefined | null,
+  subtotalBDT: number,
+  nowIso = new Date().toISOString()
+): PromoValidationResult {
+  if (!promo) {
+    return {
+      valid: false,
+      code: '',
+      discountPercent: 0,
+      discountBDT: 0,
+      messageBn: 'প্রমো কোডটি সঠিক নয় বা খুঁজে পাওয়া যায়নি।',
+      messageEn: 'Promo code is invalid or not found.',
+    };
+  }
+  if (!promo.isActive) {
+    return {
+      valid: false,
+      code: promo.code,
+      discountPercent: promo.discountPercent,
+      discountBDT: 0,
+      messageBn: 'এই প্রমো কোডটি বর্তমানে নিষ্ক্রিয় রয়েছে।',
+      messageEn: 'This promo code is currently inactive.',
+    };
+  }
+  const nowMs = Date.parse(nowIso);
+  const startMs = Date.parse(promo.startsAt);
+  const expMs = Date.parse(promo.expiresAt);
+  if (!Number.isNaN(startMs) && nowMs < startMs) {
+    return {
+      valid: false,
+      code: promo.code,
+      discountPercent: promo.discountPercent,
+      discountBDT: 0,
+      messageBn: 'এই প্রমো কোডটির অফার এখনো শুরু হয়নি।',
+      messageEn: 'This promo code is not active yet.',
+    };
+  }
+  if (!Number.isNaN(expMs) && nowMs > expMs) {
+    return {
+      valid: false,
+      code: promo.code,
+      discountPercent: promo.discountPercent,
+      discountBDT: 0,
+      messageBn: 'এই প্রমো কোডটির মেয়াদ শেষ হয়ে গেছে।',
+      messageEn: 'This promo code has expired.',
+    };
+  }
+  if (typeof promo.usageLimit === 'number' && promo.usageLimit > 0 && promo.usedCount >= promo.usageLimit) {
+    return {
+      valid: false,
+      code: promo.code,
+      discountPercent: promo.discountPercent,
+      discountBDT: 0,
+      messageBn: 'প্রমো কোডটির ব্যবহারের সীমা পূর্ণ হয়ে গেছে।',
+      messageEn: 'This promo code has reached its redemption limit.',
+    };
+  }
+  if (subtotalBDT < (promo.minOrderBDT || 0)) {
+    return {
+      valid: false,
+      code: promo.code,
+      discountPercent: promo.discountPercent,
+      discountBDT: 0,
+      messageBn: `কোডটি ব্যবহার করতে ন্যূনতম ৳ ${promo.minOrderBDT.toLocaleString()} অর্ডার প্রয়োজন।`,
+      messageEn: `Minimum order of BDT ${promo.minOrderBDT.toLocaleString()} is required.`,
+    };
+  }
+
+  let discountBDT = Math.round((subtotalBDT * Math.max(1, Math.min(90, promo.discountPercent))) / 100);
+  if (typeof promo.maxDiscountBDT === 'number' && promo.maxDiscountBDT > 0) {
+    discountBDT = Math.min(discountBDT, promo.maxDiscountBDT);
+  }
+  discountBDT = Math.min(subtotalBDT, Math.max(0, discountBDT));
+
+  return {
+    valid: true,
+    code: promo.code,
+    discountPercent: promo.discountPercent,
+    discountBDT,
+    messageBn: `${promo.code} প্রয়োগ হয়েছে — ${promo.discountPercent}% ছাড় (৳ ${discountBDT.toLocaleString()})`,
+    messageEn: `${promo.code} applied — ${promo.discountPercent}% off (BDT ${discountBDT.toLocaleString()})`,
+  };
+}
+
+export function getDescendantCategoryIds(categories: Category[], rootCategoryId: string): string[] {
+  const result = new Set<string>([rootCategoryId]);
+  let added = true;
+  while (added) {
+    added = false;
+    for (const c of categories) {
+      if (c.parentId && result.has(c.parentId) && !result.has(c.id)) {
+        result.add(c.id);
+        added = true;
+      }
+    }
+  }
+  return Array.from(result);
 }
 
 export function getTotalProductStock(product: Pick<Product, 'variants'>): number {
@@ -410,7 +621,6 @@ export function isValidPublicHttpUrl(rawUrl: string): boolean {
     ) {
       return false;
     }
-    // Block private IPv4 ranges
     if (/^10\./.test(host) || /^192\.168\./.test(host)) return false;
     const match172 = /^172\.(\d+)\./.exec(host);
     if (match172) {
@@ -425,7 +635,7 @@ export function isValidPublicHttpUrl(rawUrl: string): boolean {
 
 export function isSafeMediaUrl(url: string): boolean {
   if (!url) return false;
-  if (url.startsWith('/src/assets/') || url.startsWith('/uploads/')) return true;
+  if (url.startsWith('/src/assets/') || url.startsWith('/uploads/') || url.startsWith('/assets/')) return true;
   if (url.startsWith('data:image/') || url.startsWith('data:video/')) return true;
   return isValidPublicHttpUrl(url);
 }
@@ -457,4 +667,195 @@ export function isAgentToolAuthorized(
     );
   }
   return Boolean(permissions[requiredPermission]);
+}
+
+export const COLOR_SWATCH_MAP: Record<string, string> = {
+  emerald: '#1F5C48',
+  'cypress emerald': '#1F5C48',
+  ivory: '#EDE6D6',
+  'silk ivory': '#EDE6D6',
+  champagne: '#D5B87B',
+  'midnight navy': '#1B2A4A',
+  navy: '#1B2A4A',
+  'obsidian black': '#171715',
+  obsidian: '#171715',
+  black: '#171715',
+  white: '#FAF9F6',
+  cream: '#F5EFE2',
+  beige: '#D9CEBC',
+  burgundy: '#6E2231',
+  maroon: '#6E2231',
+  rose: '#C48B8E',
+  'dusty rose': '#C48B8E',
+  blush: '#DFA8AC',
+  sage: '#7F9684',
+  olive: '#5D6846',
+  gold: '#C8A45D',
+  teal: '#1E5F63',
+  plum: '#4F2B49',
+  lavender: '#9C8EB4',
+  taupe: '#8D8175',
+  brown: '#6A4732',
+  silver: '#B8BDC4',
+  red: '#A62B2B',
+  blue: '#294C7A',
+  green: '#2B5B41',
+  pink: '#D88D9A',
+  peach: '#E5B299',
+};
+
+export function resolveColorHex(colorName: string, customHex?: string): string {
+  if (customHex && /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(customHex.trim())) {
+    return customHex.trim();
+  }
+  const normalized = (colorName || '').trim().toLowerCase();
+  if (!normalized) return '#8F6E2C';
+  if (COLOR_SWATCH_MAP[normalized]) return COLOR_SWATCH_MAP[normalized];
+  for (const [key, hex] of Object.entries(COLOR_SWATCH_MAP)) {
+    if (normalized.includes(key)) return hex;
+  }
+  return '#8F6E2C';
+}
+
+export function isCosmeticsCategory(categoryId?: string, categories?: Category[]): boolean {
+  if (!categoryId) return false;
+  if (categoryId === 'cat-cosmetics' || categoryId.startsWith('cat-cos')) return true;
+  if (categories && categories.length > 0) {
+    const cosmeticsIds = new Set(getDescendantCategoryIds(categories, 'cat-cosmetics'));
+    return cosmeticsIds.has(categoryId);
+  }
+  return false;
+}
+
+export function supportsColorVariants(categoryId?: string, categories?: Category[]): boolean {
+  return !isCosmeticsCategory(categoryId, categories);
+}
+
+export function getProductColorOptions(
+  product: Pick<Product, 'categoryId' | 'colors' | 'colorOptions' | 'variants' | 'images'>,
+  categories?: Category[]
+): ProductColorOption[] {
+  if (isCosmeticsCategory(product.categoryId, categories)) {
+    return [];
+  }
+
+  const byKey = new Map<string, ProductColorOption>();
+
+  const mergeOption = (rawName: string, patch: Partial<ProductColorOption>) => {
+    const name = (rawName || '').trim();
+    if (!name) return;
+    const key = name.toLowerCase();
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, {
+        name,
+        nameBn: patch.nameBn?.trim() || undefined,
+        hex: resolveColorHex(name, patch.hex),
+        images: Array.isArray(patch.images) ? patch.images.filter(Boolean) : [],
+      });
+    } else {
+      const mergedImages =
+        existing.images.length > 0
+          ? existing.images
+          : Array.isArray(patch.images)
+            ? patch.images.filter(Boolean)
+            : [];
+      byKey.set(key, {
+        name: existing.name,
+        nameBn: existing.nameBn || patch.nameBn?.trim() || undefined,
+        hex: patch.hex ? resolveColorHex(name, patch.hex) : existing.hex,
+        images: mergedImages,
+      });
+    }
+  };
+
+  for (const opt of product.colorOptions || []) {
+    mergeOption(opt.name, opt);
+  }
+  for (const c of product.colors || []) {
+    mergeOption(c, {});
+  }
+  for (const v of product.variants || []) {
+    if (v.color) {
+      mergeOption(v.color, { nameBn: v.colorBn, hex: v.colorHex });
+    }
+  }
+
+  return Array.from(byKey.values());
+}
+
+export function getImagesForProductColor(
+  product: Pick<Product, 'categoryId' | 'images' | 'colorOptions' | 'colors' | 'variants'>,
+  colorName?: string,
+  categories?: Category[]
+): string[] {
+  const baseImages =
+    Array.isArray(product.images) && product.images.length > 0 ? product.images : [];
+  if (!colorName || isCosmeticsCategory(product.categoryId, categories)) {
+    return baseImages;
+  }
+  const opts = getProductColorOptions(product, categories);
+  const target = colorName.trim().toLowerCase();
+  const matched = opts.find((o) => o.name.toLowerCase() === target);
+  if (matched && matched.images.length > 0) {
+    return matched.images;
+  }
+  return baseImages;
+}
+
+export function getVariantsForColor(
+  product: Pick<Product, 'categoryId' | 'variants'>,
+  colorName?: string,
+  categories?: Category[]
+): ProductVariant[] {
+  if (!colorName || isCosmeticsCategory(product.categoryId, categories)) {
+    return product.variants;
+  }
+  const hasAnyVariantColor = product.variants.some((v) => Boolean(v.color?.trim()));
+  if (!hasAnyVariantColor) {
+    return product.variants;
+  }
+  const target = colorName.trim().toLowerCase();
+  const colorMatches = product.variants.filter(
+    (v) => v.color?.trim().toLowerCase() === target
+  );
+  if (colorMatches.length > 0) {
+    return colorMatches;
+  }
+  const uncoloredFallback = product.variants.filter((v) => !v.color?.trim());
+  return uncoloredFallback.length > 0 ? uncoloredFallback : [];
+}
+
+export function isColorInStock(
+  product: Pick<Product, 'categoryId' | 'variants'>,
+  colorName: string,
+  categories?: Category[]
+): boolean {
+  const variants = getVariantsForColor(product, colorName, categories);
+  return variants.some((v) => v.stock > 0);
+}
+
+export function findBestVariantForColor(
+  product: Pick<Product, 'categoryId' | 'variants'>,
+  colorName?: string,
+  preferredVariant?: ProductVariant,
+  categories?: Category[]
+): ProductVariant | undefined {
+  const candidates = getVariantsForColor(product, colorName, categories);
+  if (candidates.length === 0) return undefined;
+
+  if (preferredVariant?.size) {
+    const sameSizeInStock = candidates.find(
+      (v) => v.size === preferredVariant.size && v.stock > 0
+    );
+    if (sameSizeInStock) return sameSizeInStock;
+    const sameSizeAny = candidates.find((v) => v.size === preferredVariant.size);
+    if (sameSizeAny) return sameSizeAny;
+  }
+
+  return candidates.find((v) => v.stock > 0) || candidates[0];
+}
+
+export function formatCartItemKey(productId: string, variantId: string, color?: string): string {
+  return `${productId}__${variantId}__${(color || '').trim().toLowerCase()}`;
 }

@@ -1,6 +1,6 @@
 {
-  "name": "Fuglu Collection",
-  "description": "Luxury dark boutique e-commerce store for Unstitched Dresses, Footwear, and Cosmetics with full-site CMS, Bangladesh payment flows, tracking hub, and configurable AI automation.",
+  "name": "FUGLU COLLECTION",
+  "description": "FUGLU COLLECTION — Luxury Bangladeshi boutique for Three Piece Collection, Shoes Collection, and Cosmetics Collection with centralized bilingual CMS, promo codes, analytics, and AI concierge.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

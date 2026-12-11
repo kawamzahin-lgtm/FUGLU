@@ -1,25 +1,42 @@
 import { useState, type FormEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { MessageCircle, Send, Sparkles, X } from 'lucide-react';
-import type { Language, SiteCMSConfig } from '../lib/commerce';
+import { MessageCircle, Send, Sparkles, TicketCheck, X } from 'lucide-react';
+import type { CustomerPublic, Language, Product, SiteCMSConfig } from '../lib/commerce';
+import type { AppAuthUser } from '../lib/supabaseClient';
+import { isLocalMockModeEnabled } from '../lib/supabaseService';
 import { t } from '../lib/i18n';
+// TODO: REMOVE BEFORE PRODUCTION
+import { getMockSessionRole, getMockState, mockCreateSupportTicket, mockTrackOrder } from '../lib/mockStore';
 import { ATELIER_EASE } from './MotionPrimitives';
 
 interface AIConciergeWidgetProps {
   lang: Language;
   cms: SiteCMSConfig;
-  customerToken: string | null;
+  customer: CustomerPublic | null;
+  authUser: AppAuthUser | null;
+  products: Product[];
+  onOpenProduct: (product: Product) => void;
 }
 
 interface ChatMessage {
   role: 'user' | 'assistant' | 'error';
   text: string;
+  recommendedProductIds?: string[];
+  ticketId?: string | null;
 }
 
-export function AIConciergeWidget({ lang, cms, customerToken }: AIConciergeWidgetProps) {
+export function AIConciergeWidget({
+  lang,
+  cms,
+  customer,
+  authUser,
+  products,
+  onOpenProduct,
+}: AIConciergeWidgetProps) {
   const [open, setOpen] = useState(false);
   const [input, setInput] = useState('');
-  const [verifyPhoneLast4, setVerifyPhoneLast4] = useState('');
+  const [orderNumber, setOrderNumber] = useState('');
+  const [customerContact, setCustomerContact] = useState('');
   const [loading, setLoading] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
 
@@ -32,32 +49,73 @@ export function AIConciergeWidget({ lang, cms, customerToken }: AIConciergeWidge
     setLoading(true);
 
     try {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'FugluSPA',
-      };
-      if (customerToken) headers.Authorization = `Bearer ${customerToken}`;
+      const trimmedOrder = orderNumber.trim();
+      const useMockCtx = isLocalMockModeEnabled() && getMockSessionRole() !== 'none';
+      const mockState = useMockCtx ? getMockState() : null;
+      const mockOrderSummary = useMockCtx && trimmedOrder ? mockTrackOrder(trimmedOrder) : null;
 
-      const res = await fetch('/api/ai/customer-reply', {
+      const res = await fetch('/api/agent-b', {
         method: 'POST',
-        headers,
+        headers: {
+          'Content-Type': 'application/json',
+        },
         body: JSON.stringify({
           message: trimmed,
           lang,
-          phoneLast4: verifyPhoneLast4.trim() || undefined,
+          customerName: customer?.name || authUser?.displayName || undefined,
+          customerContact:
+            customerContact.trim() || customer?.phone || customer?.email || undefined,
+          customerUid: authUser?.uid || null,
+          orderNumber: trimmedOrder || undefined,
+          ...(useMockCtx && mockState
+            ? {
+                mockContext: {
+                  products,
+                  categories: mockState.categories,
+                  dhakaDeliveryFee: cms.dhakaDeliveryFee,
+                  outsideDhakaDeliveryFee: cms.outsideDhakaDeliveryFee,
+                  freeShippingThreshold: cms.freeShippingThreshold,
+                  orderTracking: mockOrderSummary,
+                },
+              }
+            : {}),
         }),
       });
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || 'AI service could not respond.');
+        throw new Error(data.error || 'Agent B could not respond.');
       }
-      setMessages((prev) => [...prev, { role: 'assistant', text: data.text }]);
+
+      if (useMockCtx && data.needsSupportTicket && data.ticketId) {
+        mockCreateSupportTicket({
+          id: String(data.ticketId),
+          source: 'agent_b',
+          customerUid: authUser?.uid || null,
+          customerName: customer?.name || authUser?.displayName || 'Store Visitor',
+          customerContact: customerContact.trim() || customer?.phone || customer?.email || '',
+          orderNumber: trimmedOrder || undefined,
+          question: trimmed,
+          agentReplySummary: data.reply || '',
+        });
+      }
+
+      setMessages((prev) => [
+        ...prev,
+        {
+          role: 'assistant',
+          text: data.reply || '',
+          recommendedProductIds: Array.isArray(data.recommendedProductIds)
+            ? data.recommendedProductIds
+            : [],
+          ticketId: data.ticketId || null,
+        },
+      ]);
     } catch (err) {
       setMessages((prev) => [
         ...prev,
         {
           role: 'error',
-          text: err instanceof Error ? err.message : 'Unable to reach AI assistant.',
+          text: err instanceof Error ? err.message : 'Unable to reach Agent B concierge.',
         },
       ]);
     } finally {
@@ -77,23 +135,23 @@ export function AIConciergeWidget({ lang, cms, customerToken }: AIConciergeWidge
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 10, scale: 0.97 }}
             transition={{ duration: 0.2, ease: ATELIER_EASE }}
-            className="w-[calc(100vw-2rem)] sm:w-96 bg-[#121C1A] border border-[#CE8B73]/35 rounded-xl overflow-hidden shadow-2xl"
+            className="w-[calc(100vw-2rem)] sm:w-96 atelier-glass-modal rounded-2xl overflow-hidden shadow-2xl"
             role="dialog"
             aria-label={t(lang, 'aiConciergeTitle')}
           >
-            <div className="px-4 py-3.5 bg-[#0B1211] border-b border-[#F4EFE6]/10 flex items-center justify-between">
+            <div className="px-4 py-3.5 bg-[#11110F]/90 border-b border-[#F3EEE3]/12 flex items-center justify-between">
               <div className="space-y-0.5">
-                <div className="text-sm font-semibold text-[#F4EFE6] flex items-center gap-2">
-                  <Sparkles className="w-4 h-4 text-[#CE8B73]" aria-hidden="true" />
+                <div className="text-sm font-semibold text-[#F3EEE3] flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-[#C8A45D]" aria-hidden="true" />
                   <span>{t(lang, 'aiConciergeTitle')}</span>
                 </div>
-                <div className="text-[11px] text-[#A9A297]">{t(lang, 'aiConciergeSubtitle')}</div>
+                <div className="text-[11px] text-[#9B9488]">{t(lang, 'aiConciergeSubtitle')}</div>
               </div>
               <button
                 type="button"
                 onClick={() => setOpen(false)}
                 aria-label="Close AI assistant"
-                className="w-8 h-8 rounded-md text-[#A9A297] hover:text-[#F4EFE6] hover:bg-[#172422] flex items-center justify-center transition-colors"
+                className="w-8 h-8 rounded-md text-[#9B9488] hover:text-[#F3EEE3] hover:bg-[#1A1916] flex items-center justify-center transition-colors"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -101,51 +159,82 @@ export function AIConciergeWidget({ lang, cms, customerToken }: AIConciergeWidge
 
             <div className="h-64 overflow-y-auto p-4 space-y-3 text-sm">
               {messages.length === 0 && (
-                <div className="p-3.5 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/10 text-xs text-[#A9A297] leading-relaxed">
+                <div className="p-3.5 rounded-lg bg-[#11110F]/80 border border-[#F3EEE3]/12 text-xs text-[#9B9488] leading-relaxed">
                   {lang === 'bn'
-                    ? 'আসসালামু আলাইকুম! ফুগলু কালেকশনের থ্রি-পিস, জুতা বা কসমেটিকসের লাইভ স্টক, সাইজ, পেমেন্ট এবং আপনার অর্ডারের স্ট্যাটাস জানতে প্রশ্ন করুন।'
-                    : 'Welcome to Fuglu Collection. Ask about live stock, shoe sizes, payment methods, or your verified order status.'}
+                    ? 'আসসালামু আলাইকুম! FUGLU COLLECTION-এর থ্রি-পিস, জুতা বা কসমেটিকসের লাইভ স্টক, সাইজ, ডেলিভারি চার্জ এবং আপনার অর্ডার স্ট্যাটাস জানতে প্রশ্ন করুন।'
+                    : 'Welcome to FUGLU COLLECTION. Ask about live stock, shoe sizes, delivery rules, or check an order number.'}
                 </div>
               )}
               {messages.map((m, idx) => (
-                <div
-                  key={idx}
-                  className={`p-3 rounded-lg text-xs leading-relaxed whitespace-pre-wrap ${
-                    m.role === 'user'
-                      ? 'ml-8 bg-[#CE8B73]/18 border border-[#CE8B73]/30 text-[#F4EFE6]'
-                      : m.role === 'error'
-                        ? 'bg-red-950/50 border border-red-400/30 text-red-200'
-                        : 'mr-6 bg-[#0B1211] border border-[#F4EFE6]/10 text-[#F4EFE6]'
-                  }`}
-                >
-                  {m.text}
+                <div key={idx} className="space-y-2">
+                  <div
+                    className={`p-3 rounded-lg text-xs leading-relaxed whitespace-pre-wrap ${
+                      m.role === 'user'
+                        ? 'ml-8 bg-[#C8A45D]/18 border border-[#C8A45D]/35 text-[#F3EEE3]'
+                        : m.role === 'error'
+                          ? 'bg-red-950/50 border border-red-400/30 text-red-200'
+                          : 'mr-6 bg-[#11110F]/85 border border-[#F3EEE3]/12 text-[#F3EEE3]'
+                    }`}
+                  >
+                    {m.text}
+                  </div>
+                  {m.recommendedProductIds && m.recommendedProductIds.length > 0 && (
+                    <div className="mr-6 flex flex-wrap gap-1.5">
+                      {m.recommendedProductIds
+                        .map((id) => products.find((p) => p.id === id))
+                        .filter((p): p is Product => Boolean(p))
+                        .slice(0, 3)
+                        .map((prod) => (
+                          <button
+                            key={prod.id}
+                            type="button"
+                            onClick={() => onOpenProduct(prod)}
+                            className="px-2.5 py-1 rounded bg-[#11110F] border border-[#C8A45D]/45 text-[11px] text-[#C8A45D] hover:bg-[#C8A45D]/15 transition-colors text-left"
+                          >
+                            {lang === 'bn' ? prod.titleBn : prod.titleEn}
+                          </button>
+                        ))}
+                    </div>
+                  )}
+                  {m.ticketId && (
+                    <div className="mr-6 px-3 py-2 rounded-lg bg-[#C8A45D]/14 border border-[#C8A45D]/35 text-[11px] text-[#F3EEE3] flex items-center gap-2">
+                      <TicketCheck className="w-3.5 h-3.5 text-[#C8A45D] shrink-0" />
+                      <span>
+                        {lang === 'bn'
+                          ? `সাপোর্ট টিকিট খোলা হয়েছে: ${m.ticketId}`
+                          : `Support ticket opened: ${m.ticketId}`}
+                      </span>
+                    </div>
+                  )}
                 </div>
               ))}
               {loading && (
-                <div className="mr-8 p-3 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/10 text-xs text-[#A9A297]">
-                  {lang === 'bn' ? 'লাইভ ডেটা যাচাই করা হচ্ছে...' : 'Checking live backend catalog...'}
+                <div className="mr-8 p-3 rounded-lg bg-[#11110F]/85 border border-[#F3EEE3]/12 text-xs text-[#9B9488]">
+                  {lang === 'bn' ? 'লাইভ ক্যাটালগ যাচাই করা হচ্ছে...' : 'Checking live catalog...'}
                 </div>
               )}
             </div>
 
-            {/* Optional Order Verification + Configured Direct Channels */}
-            <div className="px-4 py-2.5 bg-[#0B1211]/75 border-t border-[#F4EFE6]/10 space-y-2 text-[11px] text-[#A9A297]">
-              <div className="flex items-center justify-between gap-2">
-                <label htmlFor="ai-phone-last4" className="shrink-0">
-                  {lang === 'bn' ? 'অর্ডার যাচাই (ফোন শেষ ৪):' : 'Order verify (Phone last 4):'}
-                </label>
+            <div className="px-4 py-2.5 bg-[#11110F]/80 border-t border-[#F3EEE3]/12 space-y-2 text-[11px] text-[#9B9488]">
+              <div className="grid grid-cols-2 gap-2">
                 <input
-                  id="ai-phone-last4"
-                  maxLength={4}
-                  value={verifyPhoneLast4}
-                  onChange={(e) => setVerifyPhoneLast4(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                  placeholder="e.g. 0412"
-                  className="w-24 px-2 py-1 rounded bg-[#121C1A] border border-[#F4EFE6]/15 font-mono-num text-[#F4EFE6] text-[11px] focus:outline-none focus:border-[#CE8B73]"
+                  value={orderNumber}
+                  onChange={(e) => setOrderNumber(e.target.value)}
+                  placeholder={lang === 'bn' ? 'অর্ডার # (ঐচ্ছিক)' : 'Order # (optional)'}
+                  aria-label="Order Number for AI Lookup"
+                  className="px-2 py-1.5 rounded bg-[#1A1916] border border-[#F3EEE3]/18 font-mono-num text-[#F3EEE3] text-[11px] focus:outline-none focus:border-[#C8A45D]"
+                />
+                <input
+                  value={customerContact}
+                  onChange={(e) => setCustomerContact(e.target.value)}
+                  placeholder={lang === 'bn' ? 'ফোন/ইমেইল (ঐচ্ছিক)' : 'Phone/Email (optional)'}
+                  aria-label="Contact info for support ticket"
+                  className="px-2 py-1.5 rounded bg-[#1A1916] border border-[#F3EEE3]/18 text-[#F3EEE3] text-[11px] focus:outline-none focus:border-[#C8A45D]"
                 />
               </div>
 
               {(hasWhatsapp || hasMessenger || cms.socialLinks.facebookUrl) && (
-                <div className="flex items-center justify-between pt-1.5 border-t border-[#F4EFE6]/10">
+                <div className="flex items-center justify-between pt-1.5 border-t border-[#F3EEE3]/10">
                   <span>{lang === 'bn' ? 'সরাসরি চ্যাট:' : 'Direct channels:'}</span>
                   <div className="flex items-center gap-3">
                     {hasWhatsapp && (
@@ -153,7 +242,7 @@ export function AIConciergeWidget({ lang, cms, customerToken }: AIConciergeWidge
                         href={`https://wa.me/${cms.socialLinks.whatsappNumber.replace(/[^0-9]/g, '')}`}
                         target="_blank"
                         rel="noreferrer"
-                        className="text-[#CE8B73] hover:underline"
+                        className="text-[#C8A45D] hover:underline"
                       >
                         {t(lang, 'chatWhatsApp')}
                       </a>
@@ -163,7 +252,7 @@ export function AIConciergeWidget({ lang, cms, customerToken }: AIConciergeWidge
                         href={`https://m.me/${cms.socialLinks.messengerUsername}`}
                         target="_blank"
                         rel="noreferrer"
-                        className="text-[#CE8B73] hover:underline"
+                        className="text-[#C8A45D] hover:underline"
                       >
                         {t(lang, 'chatMessenger')}
                       </a>
@@ -173,7 +262,7 @@ export function AIConciergeWidget({ lang, cms, customerToken }: AIConciergeWidge
                         href={cms.socialLinks.facebookUrl}
                         target="_blank"
                         rel="noreferrer"
-                        className="text-[#CE8B73] hover:underline"
+                        className="text-[#C8A45D] hover:underline"
                       >
                         Facebook
                       </a>
@@ -185,14 +274,14 @@ export function AIConciergeWidget({ lang, cms, customerToken }: AIConciergeWidge
 
             <form
               onSubmit={handleAsk}
-              className="p-3 bg-[#0B1211] border-t border-[#F4EFE6]/10 flex gap-2"
+              className="p-3 bg-[#11110F] border-t border-[#F3EEE3]/12 flex gap-2"
             >
               <input
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 placeholder={t(lang, 'aiAskPlaceholder')}
                 aria-label={t(lang, 'aiAskPlaceholder')}
-                className="flex-1 px-3 py-2 rounded-lg bg-[#121C1A] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6] focus:outline-none focus:border-[#CE8B73]"
+                className="flex-1 px-3 py-2 rounded-lg bg-[#1A1916] border border-[#F3EEE3]/18 text-xs text-[#F3EEE3] focus:outline-none focus:border-[#C8A45D]"
               />
               <button
                 type="submit"
@@ -211,9 +300,9 @@ export function AIConciergeWidget({ lang, cms, customerToken }: AIConciergeWidge
         type="button"
         onClick={() => setOpen((o) => !o)}
         aria-label={t(lang, 'aiConciergeTitle')}
-        className="px-4 py-2.5 rounded-full bg-[#CE8B73] hover:bg-[#DF9E87] text-[#0B1211] font-semibold text-xs shadow-lg flex items-center gap-2 transition-colors whitespace-nowrap"
+        className="px-4 py-2.5 rounded-full bg-[#11110F] hover:bg-[#1A1916] text-[#F3EEE3] border border-[#C8A45D]/60 font-semibold text-xs shadow-xl flex items-center gap-2 transition-colors whitespace-nowrap"
       >
-        <MessageCircle className="w-4 h-4" />
+        <MessageCircle className="w-4 h-4 text-[#C8A45D]" />
         <span>{t(lang, 'aiConciergeTitle')}</span>
       </button>
     </div>

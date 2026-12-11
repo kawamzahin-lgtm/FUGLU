@@ -8,11 +8,13 @@ export function BrandLogoMark({
   brandName,
   logoText,
   size = 'md',
+  shape = 'circle',
 }: {
   logoImageUrl?: string;
   brandName: string;
   logoText?: string;
-  size?: 'sm' | 'md' | 'lg';
+  size?: 'sm' | 'md' | 'lg' | 'xl';
+  shape?: 'circle' | 'crest';
 }) {
   const [imgFailed, setImgFailed] = useState(false);
 
@@ -21,24 +23,40 @@ export function BrandLogoMark({
   }, [logoImageUrl]);
 
   const dims =
-    size === 'sm' ? 'w-7 h-7 text-[10px]' : size === 'lg' ? 'w-12 h-12 text-sm' : 'w-9 h-9 text-xs';
+    size === 'sm'
+      ? 'w-7 h-7 text-[10px]'
+      : size === 'xl'
+        ? 'w-28 h-28 sm:w-32 sm:h-32 text-base'
+        : size === 'lg'
+          ? 'w-12 h-12 text-sm'
+          : 'w-9 h-9 text-xs';
+  const pxDim = size === 'sm' ? 28 : size === 'xl' ? 128 : size === 'lg' ? 48 : 36;
+  const radius = shape === 'crest' ? 'rounded-xl' : 'rounded-full';
   const initials = (logoText || brandName || 'FC').trim().slice(0, 2).toUpperCase();
+  const localWebp = logoImageUrl?.match(/^(\/src\/assets\/images\/[^/]+)\.jpg$/)?.[1];
 
   return (
     <span
-      className={`${dims} rounded-full overflow-hidden shrink-0 inline-flex items-center justify-center border border-[#CE8B73]/45 bg-[#121C1A] shadow-[inset_0_0_0_1px_rgba(244,239,230,0.08)]`}
+      className={`${dims} ${radius} overflow-hidden shrink-0 inline-flex items-center justify-center border border-[#C8A45D]/55 bg-[#11110F] shadow-[inset_0_0_0_1px_rgba(243,238,227,0.08)]`}
       aria-hidden={logoImageUrl && !imgFailed ? undefined : true}
     >
       {logoImageUrl && !imgFailed ? (
-        <img
-          src={logoImageUrl}
-          alt={brandName}
-          referrerPolicy="no-referrer"
-          onError={() => setImgFailed(true)}
-          className="w-full h-full object-cover"
-        />
+        <picture className="block w-full h-full">
+          {localWebp && <source type="image/webp" srcSet={`${localWebp}.webp`} />}
+          <img
+            src={logoImageUrl}
+            alt={brandName}
+            width={pxDim}
+            height={pxDim}
+            loading="eager"
+            decoding="async"
+            referrerPolicy="no-referrer"
+            onError={() => setImgFailed(true)}
+            className="w-full h-full object-cover"
+          />
+        </picture>
       ) : (
-        <span className="font-display font-semibold tracking-wider text-[#CE8B73]">{initials}</span>
+        <span className="font-display font-semibold tracking-wider text-[#C8A45D]">{initials}</span>
       )}
     </span>
   );
@@ -175,7 +193,7 @@ export function ParallaxAtelierFrame({
     <div ref={containerRef} className={`relative ${className}`}>
       <motion.div
         style={{ y: frameY }}
-        className="hidden sm:block absolute -inset-3 rounded-2xl border border-[#CE8B73]/30 translate-x-2.5 translate-y-2.5 pointer-events-none"
+        className="hidden sm:block absolute -inset-3 rounded-2xl border border-[#C8A45D]/35 translate-x-2.5 translate-y-2.5 pointer-events-none"
         aria-hidden="true"
       />
       <motion.div style={{ y }} className="relative">

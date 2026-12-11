@@ -60,17 +60,17 @@ export function AdminPaymentsSection({
 
   return (
     <form onSubmit={onSaveCms} className="space-y-6">
-      <div className="atelier-panel border-[#CE8B73]/30 p-5 sm:p-6 flex items-start gap-3.5">
-        <ShieldAlert className="w-5 h-5 text-[#CE8B73] shrink-0 mt-0.5" />
-        <div className="text-xs text-[#A9A297] leading-relaxed space-y-1.5">
-          <div className="font-semibold text-sm text-[#F4EFE6]">
+      <div className="atelier-panel border-[#C8A45D]/45 p-5 sm:p-6 flex items-start gap-3.5">
+        <ShieldAlert className="w-5 h-5 text-[#8F6E2C] shrink-0 mt-0.5" />
+        <div className="text-xs text-[#5C574E] leading-relaxed space-y-1.5">
+          <div className="font-semibold text-sm text-[#11110F]">
             {lang === 'bn'
-              ? 'পেমেন্ট গেটওয়ে ও ম্যানুয়াল ভেরিফিকেশন নীতি'
+              ? 'পেমেন্ট গেটওয়ে ও ম্যানুয়াল ভেরিফিকেশন নীতি'
               : 'Payment Gateway & Manual Verification Transparency'}
           </div>
           <p>
             {lang === 'bn'
-              ? 'কোনো ভুয়া গেটওয়ে ক্রেডেনশিয়াল বা নম্বর এখানে আগে থেকে সেট করা হয়নি। বিকাশ, নগদ ও রকেট নম্বর এখান থেকে সেট করলে চেকআউটে ম্যানুয়াল TrxID ভেরিফিকেশন হিসেবে কাজ করবে। কার্ড বা মার্চেন্ট API পেমেন্টের জন্য প্রোডাকশন .env-এ আসল API কী প্রয়োজন।'
+              ? 'কোনো ভুয়া গেটওয়ে ক্রেডেনশিয়াল বা নম্বর এখানে আগে থেকে সেট করা হয়নি। বিকাশ, নগদ ও রকেট নম্বর এখান থেকে সেট করলে চেকআউটে ম্যানুয়াল TrxID ভেরিফিকেশন হিসেবে কাজ করবে। কার্ড বা মার্চেন্ট API পেমেন্টের জন্য প্রোডাকশন .env-এ আসল API কী প্রয়োজন।'
               : 'No placeholder merchant numbers or fake gateway credentials are pre-filled. Configuring bKash, Nagad, or Rocket account numbers enables transparent manual Transaction ID collection at checkout. Live Merchant API verification (SSLCommerz / bKash Merchant / Nagad API) requires real server environment credentials.'}
           </p>
         </div>
@@ -83,28 +83,28 @@ export function AdminPaymentsSection({
             <div
               key={key}
               className={`atelier-panel p-5 sm:p-6 space-y-4 transition-colors ${
-                m.enabled ? 'border-[#CE8B73]/35' : ''
+                m.enabled ? 'border-[#C8A45D]/55' : ''
               }`}
             >
-              <div className="flex items-center justify-between gap-3 border-b border-[#F4EFE6]/10 pb-3.5">
+              <div className="flex items-center justify-between gap-3 border-b border-[#11110F]/10 pb-3.5">
                 <div className="flex items-center gap-2.5 min-w-0">
                   {key === 'card' ? (
-                    <CreditCard className="w-4 h-4 text-[#CE8B73] shrink-0" />
+                    <CreditCard className="w-4 h-4 text-[#8F6E2C] shrink-0" />
                   ) : (
-                    <Wallet className="w-4 h-4 text-[#CE8B73] shrink-0" />
+                    <Wallet className="w-4 h-4 text-[#8F6E2C] shrink-0" />
                   )}
-                  <h3 className="font-display text-lg font-semibold text-[#F4EFE6] truncate">
+                  <h3 className="font-display text-lg font-semibold text-[#11110F] truncate">
                     {label}
                   </h3>
                 </div>
-                <label className="flex items-center gap-2 text-xs text-[#F4EFE6] cursor-pointer shrink-0 select-none">
+                <label className="flex items-center gap-2 text-xs text-[#11110F] cursor-pointer shrink-0 select-none">
                   <input
                     type="checkbox"
                     checked={m.enabled}
                     onChange={(e) => updateMethod(key, { enabled: e.target.checked })}
-                    className="accent-[#CE8B73]"
+                    className="accent-[#11110F]"
                   />
-                  <span className={m.enabled ? 'text-[#CE8B73] font-medium' : 'text-[#A9A297]'}>
+                  <span className={m.enabled ? 'text-[#8F6E2C] font-semibold' : 'text-[#5C574E]'}>
                     {m.enabled ? 'Enabled' : 'Disabled'}
                   </span>
                 </label>
@@ -112,7 +112,7 @@ export function AdminPaymentsSection({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] text-[#A9A297] mb-1.5">
+                  <label className="block text-[11px] text-[#5C574E] mb-1.5">
                     Display Name (BN)
                   </label>
                   <input
@@ -122,7 +122,7 @@ export function AdminPaymentsSection({
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] text-[#A9A297] mb-1.5">
+                  <label className="block text-[11px] text-[#5C574E] mb-1.5">
                     Display Name (EN)
                   </label>
                   <input
@@ -135,7 +135,7 @@ export function AdminPaymentsSection({
 
               {hasAccountNumber && (
                 <div>
-                  <label className="block text-[11px] text-[#A9A297] mb-1.5">
+                  <label className="block text-[11px] text-[#5C574E] mb-1.5">
                     {key === 'card'
                       ? 'Merchant Store / Gateway Identifier'
                       : `${key.toUpperCase()} Merchant / Personal Number`}
@@ -155,7 +155,7 @@ export function AdminPaymentsSection({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] text-[#A9A297] mb-1.5">
+                  <label className="block text-[11px] text-[#5C574E] mb-1.5">
                     Checkout Instructions (BN)
                   </label>
                   <textarea
@@ -166,7 +166,7 @@ export function AdminPaymentsSection({
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] text-[#A9A297] mb-1.5">
+                  <label className="block text-[11px] text-[#5C574E] mb-1.5">
                     Checkout Instructions (EN)
                   </label>
                   <textarea
@@ -180,7 +180,7 @@ export function AdminPaymentsSection({
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
                 <div>
-                  <label className="block text-[11px] text-[#A9A297] mb-1.5">
+                  <label className="block text-[11px] text-[#5C574E] mb-1.5">
                     Integration Mode
                   </label>
                   <select
@@ -199,7 +199,7 @@ export function AdminPaymentsSection({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-[11px] text-[#A9A297] mb-1.5">Environment</label>
+                  <label className="block text-[11px] text-[#5C574E] mb-1.5">Environment</label>
                   <select
                     value={m.environmentMode}
                     onChange={(e) =>
@@ -212,8 +212,8 @@ export function AdminPaymentsSection({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-[11px] text-[#A9A297] mb-1.5">API Status</label>
-                  <div className="px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/10 text-[11px] font-mono-num text-[#CE8B73] truncate">
+                  <label className="block text-[11px] text-[#5C574E] mb-1.5">API Status</label>
+                  <div className="px-3 py-2 rounded-lg bg-[#F3EEE3] border border-[#11110F]/12 text-[11px] font-mono-num text-[#8F6E2C] truncate">
                     {m.apiConnectionStatus}
                   </div>
                 </div>

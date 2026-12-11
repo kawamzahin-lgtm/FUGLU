@@ -1,31 +1,37 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   Activity,
+  BarChart3,
   Bot,
   CreditCard,
   Download,
   Edit3,
+  Eye,
   FolderPlus,
+  History,
   LayoutDashboard,
   LogOut,
   Package,
   Plus,
   Printer,
+  RotateCcw,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Tag,
   Trash2,
   Upload,
 } from 'lucide-react';
 import {
   formatBDT,
+  getDescendantCategoryIds,
   getTotalProductStock,
-  type AIProviderConfig,
-  type AgentAuditLogEntry,
-  type AgentPendingApproval,
+  type AdminOrderAnalyticsReport,
   type AgentPlatformConfig,
+  type AnalyticsTrafficSummary,
   type Category,
-  type ContactInquiry,
+  type CmsVersionEntry,
   type CustomerPublic,
   type FAQItem,
   type Language,
@@ -34,25 +40,64 @@ import {
   type PaymentVerificationStatus,
   type Product,
   type ProductVariant,
+  type PromoCode,
   type PromoPage,
   type SiteCMSConfig,
+  type SupportTicket,
   type TrackingConfig,
-  type TrackingEvent,
 } from '../lib/commerce';
+import {
+  signInWithSupabaseEmailPassword,
+  signInWithSupabaseGoogle,
+  type AppAuthUser,
+} from '../lib/supabaseClient';
+import {
+  deleteCategoryInSupabase,
+  deleteProductInSupabase,
+  deletePromoCodeInSupabase,
+  deletePromoPageInSupabase,
+  fetchAdminAnalyticsReport,
+  fetchAdminBootstrapData,
+  fetchAdminCustomersPage,
+  fetchAdminOrdersPage,
+  fetchAdminTicketsPage,
+  isLocalMockModeEnabled,
+  saveAdminCms,
+  saveAdminIntegrations,
+  saveCategoryInSupabase,
+  saveProductInSupabase,
+  savePromoCodeInSupabase,
+  savePromoPageInSupabase,
+  updateOrderStatusInSupabase,
+  updateSupportTicketStatusInSupabase,
+} from '../lib/supabaseService';
+// TODO: REMOVE BEFORE PRODUCTION
+import {
+  isMockUserObject,
+  mockApplyAgentACommand,
+  resetMockStore,
+  setMockSessionRole,
+  type AgentACommandPlan,
+} from '../lib/mockStore';
+import { uploadMediaToStorage } from '../lib/supabaseStorage';
+import { trackStoreEvent } from '../lib/metaTracking';
 import { BrandLogoMark, SectionReveal } from './MotionPrimitives';
-import { AdminAgentSection } from './admin/AdminAgentSection';
+import { OrderStatusTimeline } from './OrderStatusTimeline';
+import { AdminAgentSection, type GeneratedSeoPack } from './admin/AdminAgentSection';
+import { AdminAnalyticsSection } from './admin/AdminAnalyticsSection';
 import { AdminPaymentsSection } from './admin/AdminPaymentsSection';
 
 interface AdminPortalProps {
   lang: Language;
-  adminToken: string | null;
+  authUser: AppAuthUser | null;
+  isAdmin: boolean;
   adminName: string | null;
-  onAdminAuthenticated: (token: string, name: string) => void;
-  onAdminLogout: () => void;
+  onAdminLogout: () => Promise<void> | void;
   onStorefrontDataChanged: () => void;
+  onPreviewCmsDraft?: (draft: SiteCMSConfig) => void;
 }
 
-type AdminTab = 'orders' | 'cms' | 'catalog' | 'promo' | 'payments' | 'tracking' | 'ai';
+type AdminTab = 'orders' | 'analytics' | 'cms' | 'catalog' | 'promo' | 'payments' | 'tracking' | 'ai';
 
 const EMPTY_VARIANT = (): ProductVariant => ({
   id: `v-${Math.random().toString(36).slice(2, 7)}`,
@@ -63,24 +108,59 @@ const EMPTY_VARIANT = (): ProductVariant => ({
   priceDeltaBDT: 0,
 });
 
+const COSMETICS_SHADE_PRESET = (skuBase: string): ProductVariant[] => [
+  {
+    id: `v-${Math.random().toString(36).slice(2, 6)}-s1`,
+    labelBn: 'শেড ১',
+    labelEn: 'Shade 1',
+    sku: `${skuBase || 'FC-CM'}-S1`,
+    stock: 20,
+    priceDeltaBDT: 0,
+  },
+  {
+    id: `v-${Math.random().toString(36).slice(2, 6)}-s2`,
+    labelBn: 'শেড ২',
+    labelEn: 'Shade 2',
+    sku: `${skuBase || 'FC-CM'}-S2`,
+    stock: 15,
+    priceDeltaBDT: 0,
+  },
+];
+
+const EMPTY_TRAFFIC: AnalyticsTrafficSummary = {
+  totalVisitors: 0,
+  totalSessions: 0,
+  totalPageViews: 0,
+  todayVisitors: 0,
+  todaySessions: 0,
+  todayPageViews: 0,
+};
+
+function parseError(err: unknown): string {
+  if (!(err instanceof Error)) return 'Operation failed.';
+  try {
+    const parsed = JSON.parse(err.message) as { error?: string };
+    if (parsed?.error) return parsed.error;
+  } catch {
+    // plain text
+  }
+  return err.message;
+}
+
 export function AdminPortal({
   lang,
-  adminToken,
+  authUser,
+  isAdmin,
   adminName,
-  onAdminAuthenticated,
   onAdminLogout,
   onStorefrontDataChanged,
+  onPreviewCmsDraft,
 }: AdminPortalProps) {
-  // Auth state
-  const [authStatus, setAuthStatus] = useState<{
-    hasAdminClaimed: boolean;
-    usesEnvPasscode: boolean;
-  } | null>(null);
-  const [authName, setAuthName] = useState('Fuglu Admin');
-  const [authEmail, setAuthEmail] = useState('admin@fuglucollection.com');
-  const [authPassword, setAuthPassword] = useState('');
   const [authError, setAuthError] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
+  const [showEmailLogin, setShowEmailLogin] = useState(false);
+  const [adminEmailInput, setAdminEmailInput] = useState('');
+  const [adminPasswordInput, setAdminPasswordInput] = useState('');
 
   // Dashboard state
   const [activeTab, setActiveTab] = useState<AdminTab>('orders');
@@ -89,32 +169,43 @@ export function AdminPortal({
   const [errorMsg, setErrorMsg] = useState('');
 
   const [cms, setCms] = useState<SiteCMSConfig | null>(null);
+  const [cmsVersions, setCmsVersions] = useState<CmsVersionEntry[]>([]);
+  const [cmsSnapshotLabel, setCmsSnapshotLabel] = useState('');
   const [categories, setCategories] = useState<Category[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [promoPages, setPromoPages] = useState<PromoPage[]>([]);
+  const [promoCodes, setPromoCodes] = useState<PromoCode[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
+  const [ordersPage, setOrdersPage] = useState(1);
+  const [ordersTotal, setOrdersTotal] = useState(0);
+  const [ordersStatusFilter, setOrdersStatusFilter] = useState('all');
+  const [ordersSearch, setOrdersSearch] = useState('');
   const [customers, setCustomers] = useState<CustomerPublic[]>([]);
-  const [contactInquiries, setContactInquiries] = useState<ContactInquiry[]>([]);
+  const [customersPage, setCustomersPage] = useState(1);
+  const [customersTotal, setCustomersTotal] = useState(0);
+  const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
+  const [ticketsPage, setTicketsPage] = useState(1);
+  const [ticketsTotal, setTicketsTotal] = useState(0);
   const [tracking, setTracking] = useState<TrackingConfig | null>(null);
-  const [trackingEvents, setTrackingEvents] = useState<TrackingEvent[]>([]);
-  const [aiConfig, setAiConfig] = useState<AIProviderConfig | null>(null);
   const [agentConfig, setAgentConfig] = useState<AgentPlatformConfig | null>(null);
-  const [agentAuditLogs, setAgentAuditLogs] = useState<AgentAuditLogEntry[]>([]);
-  const [agentApprovals, setAgentApprovals] = useState<AgentPendingApproval[]>([]);
-  const [envSecretConfigured, setEnvSecretConfigured] = useState(false);
-  const [maskedSecretPreview, setMaskedSecretPreview] = useState('');
+  const [trafficSummary, setTrafficSummary] = useState<AnalyticsTrafficSummary>(EMPTY_TRAFFIC);
+  const [orderAnalytics, setOrderAnalytics] = useState<AdminOrderAnalyticsReport | null>(null);
+  const [loadingAnalytics, setLoadingAnalytics] = useState(false);
 
   // Category create & inline edit
   const [newCatBn, setNewCatBn] = useState('');
   const [newCatEn, setNewCatEn] = useState('');
   const [newCatDescBn, setNewCatDescBn] = useState('');
   const [newCatDescEn, setNewCatDescEn] = useState('');
+  const [newCatParentId, setNewCatParentId] = useState<string>('');
+  const [newCatSortOrder, setNewCatSortOrder] = useState<number>(20);
+  const [newCatIsActive, setNewCatIsActive] = useState<boolean>(true);
   const [newCatImage, setNewCatImage] = useState(
     '/src/assets/images/fuglu_dress_ivory_1796247330709.jpg'
   );
   const [editingCat, setEditingCat] = useState<Category | null>(null);
 
-  // Multi-variant & multi-image Product editor
+  // Multi-variant, multi-image & SEO Product editor
   const [editingProdId, setEditingProdId] = useState<string | null>(null);
   const [prodTitleBn, setProdTitleBn] = useState('');
   const [prodTitleEn, setProdTitleEn] = useState('');
@@ -122,7 +213,13 @@ export function AdminPortal({
   const [prodSubEn, setProdSubEn] = useState('');
   const [prodDescBn, setProdDescBn] = useState('');
   const [prodDescEn, setProdDescEn] = useState('');
+  const [prodSeoTitle, setProdSeoTitle] = useState('');
+  const [prodSeoDesc, setProdSeoDesc] = useState('');
+  const [prodTagsText, setProdTagsText] = useState('');
+  const [prodSizesText, setProdSizesText] = useState('');
+  const [prodColorsText, setProdColorsText] = useState('');
   const [prodCatId, setProdCatId] = useState('cat-unstitched');
+  const [prodSubcategoryId, setProdSubcategoryId] = useState('');
   const [prodPrice, setProdPrice] = useState(2500);
   const [prodComparePrice, setProdComparePrice] = useState<string>('');
   const [prodSku, setProdSku] = useState('FC-NEW-01');
@@ -140,12 +237,31 @@ export function AdminPortal({
   const [newPromoProductId, setNewPromoProductId] = useState('');
   const [newPromoPrice, setNewPromoPrice] = useState(3900);
 
-  // AI & Agent Studio
-  const [aiTopic, setAiTopic] = useState('');
-  const [aiMode, setAiMode] = useState<'copy' | 'image_prompt' | 'promo_video_script'>('copy');
-  const [aiOutput, setAiOutput] = useState('');
+  // Promo Code CRUD form
+  const [editingCodeId, setEditingCodeId] = useState<string | null>(null);
+  const [codeValue, setCodeValue] = useState('');
+  const [codeDescBn, setCodeDescBn] = useState('');
+  const [codeDescEn, setCodeDescEn] = useState('');
+  const [codePercent, setCodePercent] = useState(10);
+  const [codeMinOrder, setCodeMinOrder] = useState(2000);
+  const [codeMaxDiscount, setCodeMaxDiscount] = useState('1500');
+  const [codeUsageLimit, setCodeUsageLimit] = useState('250');
+  const [codeExpiresAt, setCodeExpiresAt] = useState('2027-12-31');
+  const [codeIsActive, setCodeIsActive] = useState(true);
+
+  // AI Worker Studio & Reel
+  const [seoTopic, setSeoTopic] = useState('');
+  const [seoCategoryName, setSeoCategoryName] = useState('Three Piece Collection');
+  const [generatedSeoPack, setGeneratedSeoPack] = useState<GeneratedSeoPack | null>(null);
+  const [workerStatusText, setWorkerStatusText] = useState('');
   const [agentCommandOutput, setAgentCommandOutput] = useState('');
+  const [pendingAgentApproval, setPendingAgentApproval] = useState<{
+    instruction: string;
+    commandType: string;
+    message: string;
+  } | null>(null);
   const [aiBusy, setAiBusy] = useState(false);
+  const [capiTestOutput, setCapiTestOutput] = useState('');
   const [videoUrl, setVideoUrl] = useState('');
   const [renderingReel, setRenderingReel] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -153,56 +269,131 @@ export function AdminPortal({
   // Order Invoice preview
   const [inspectOrder, setInspectOrder] = useState<Order | null>(null);
 
-  function authHeaders(json = true): Record<string, string> {
-    const h: Record<string, string> = { 'X-Requested-With': 'FugluSPA' };
-    if (json) h['Content-Type'] = 'application/json';
-    if (adminToken) h['Authorization'] = `Bearer ${adminToken}`;
-    return h;
-  }
-
-  useEffect(() => {
-    if (!adminToken) {
-      fetch('/api/admin/auth/status')
-        .then((r) => r.json())
-        .then((d) => setAuthStatus(d))
-        .catch(() => setAuthStatus({ hasAdminClaimed: false, usesEnvPasscode: false }));
-    } else {
-      loadDashboard();
-    }
-  }, [adminToken]);
-
   async function loadDashboard() {
-    if (!adminToken) return;
+    if (!authUser || !isAdmin) return;
     setLoadingDash(true);
     try {
-      const res = await fetch('/api/admin/dashboard', {
-        headers: authHeaders(false),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to load admin data');
-      setCms(data.cms);
-      setCategories(data.categories || []);
-      setProducts(data.products || []);
-      setPromoPages(data.promoPages || []);
-      setOrders(data.orders || []);
-      setCustomers(data.customers || []);
-      setContactInquiries(data.contactInquiries || []);
-      setTracking(data.tracking);
-      setTrackingEvents(data.trackingEvents || []);
-      setAiConfig(data.aiConfig);
-      setAgentConfig(data.agentConfig);
-      setAgentAuditLogs(data.agentAuditLogs || []);
-      setAgentApprovals(data.agentApprovals || []);
-      setEnvSecretConfigured(Boolean(data.envSecretConfigured));
-      setMaskedSecretPreview(data.maskedSecretPreview || '');
-      if (data.categories?.[0]) setProdCatId(data.categories[0].id);
-      if (data.products?.[0] && !newPromoProductId) setNewPromoProductId(data.products[0].id);
+      const token = await authUser.getIdToken();
+      const now = new Date();
+      const monthStartIso = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0).toISOString();
+      const todayEndIso = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).toISOString();
+
+      const [bootstrap, ordersRes, customersRes, ticketsRes, analyticsRes] = await Promise.all([
+        fetchAdminBootstrapData(),
+        fetchAdminOrdersPage({
+          page: 1,
+          limit: 20,
+          status: ordersStatusFilter,
+          search: ordersSearch,
+          authToken: token,
+        }),
+        fetchAdminCustomersPage({ page: 1, limit: 20, authToken: token }),
+        fetchAdminTicketsPage({ page: 1, limit: 20, authToken: token }),
+        fetchAdminAnalyticsReport({ fromIso: monthStartIso, toIso: todayEndIso, authToken: token }),
+      ]);
+      setCms(bootstrap.cms);
+      setCmsVersions(bootstrap.cmsVersions || []);
+      setCategories(bootstrap.categories);
+      setProducts(bootstrap.products);
+      setPromoPages(bootstrap.promoPages);
+      setPromoCodes(bootstrap.promoCodes || []);
+      setTracking(bootstrap.tracking);
+      setAgentConfig(bootstrap.agentConfig);
+
+      setOrders(ordersRes.rows);
+      setOrdersPage(ordersRes.page);
+      setOrdersTotal(ordersRes.total);
+
+      setCustomers(customersRes.rows);
+      setCustomersPage(customersRes.page);
+      setCustomersTotal(customersRes.total);
+
+      setSupportTickets(ticketsRes.rows);
+      setTicketsPage(ticketsRes.page);
+      setTicketsTotal(ticketsRes.total);
+
+      setOrderAnalytics(analyticsRes.orderAnalytics);
+      setTrafficSummary(analyticsRes.trafficSummary);
+
+      if (bootstrap.categories[0]) {
+        setProdCatId((prev) => prev || bootstrap.categories[0].id);
+        setSeoCategoryName((prev) => prev || bootstrap.categories[0].nameEn);
+      }
+      if (bootstrap.products[0]) {
+        setNewPromoProductId((prev) => prev || bootstrap.products[0].id);
+      }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Dashboard load error');
+      setErrorMsg(parseError(err));
     } finally {
       setLoadingDash(false);
     }
   }
+
+  async function loadOrdersPage(nextPage: number, status = ordersStatusFilter, search = ordersSearch) {
+    if (!authUser || !isAdmin) return;
+    try {
+      const token = await authUser.getIdToken();
+      const res = await fetchAdminOrdersPage({
+        page: nextPage,
+        limit: 20,
+        status,
+        search,
+        authToken: token,
+      });
+      setOrders(res.rows);
+      setOrdersPage(res.page);
+      setOrdersTotal(res.total);
+    } catch (err) {
+      setErrorMsg(parseError(err));
+    }
+  }
+
+  async function loadCustomersPage(nextPage: number) {
+    if (!authUser || !isAdmin) return;
+    try {
+      const token = await authUser.getIdToken();
+      const res = await fetchAdminCustomersPage({ page: nextPage, limit: 20, authToken: token });
+      setCustomers(res.rows);
+      setCustomersPage(res.page);
+      setCustomersTotal(res.total);
+    } catch (err) {
+      setErrorMsg(parseError(err));
+    }
+  }
+
+  async function loadTicketsPage(nextPage: number) {
+    if (!authUser || !isAdmin) return;
+    try {
+      const token = await authUser.getIdToken();
+      const res = await fetchAdminTicketsPage({ page: nextPage, limit: 20, authToken: token });
+      setSupportTickets(res.rows);
+      setTicketsPage(res.page);
+      setTicketsTotal(res.total);
+    } catch (err) {
+      setErrorMsg(parseError(err));
+    }
+  }
+
+  async function handleAnalyticsDateRangeChange(fromIso: string, toIso: string) {
+    if (!authUser || !isAdmin) return;
+    setLoadingAnalytics(true);
+    try {
+      const token = await authUser.getIdToken();
+      const analyticsRes = await fetchAdminAnalyticsReport({ fromIso, toIso, authToken: token });
+      setOrderAnalytics(analyticsRes.orderAnalytics);
+      setTrafficSummary(analyticsRes.trafficSummary);
+    } catch (err) {
+      setErrorMsg(parseError(err));
+    } finally {
+      setLoadingAnalytics(false);
+    }
+  }
+
+  useEffect(() => {
+    if (authUser && isAdmin) {
+      void loadDashboard();
+    }
+  }, [authUser?.uid, isAdmin]);
 
   function showNotice(msg: string) {
     setNotice(msg);
@@ -210,151 +401,200 @@ export function AdminPortal({
     setTimeout(() => setNotice(''), 4500);
   }
 
-  async function handleAdminAuth(e: FormEvent) {
-    e.preventDefault();
+  async function handleGoogleAdminSignIn() {
     setAuthError('');
     setAuthLoading(true);
     try {
-      const isSetup = authStatus && !authStatus.usesEnvPasscode && !authStatus.hasAdminClaimed;
-      const endpoint = isSetup ? '/api/admin/auth/setup' : '/api/admin/auth/login';
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'FugluSPA' },
-        body: JSON.stringify({
-          name: authName,
-          email: authEmail,
-          password: authPassword,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Admin login failed');
-      onAdminAuthenticated(data.token, data.admin.name);
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Authentication error');
+      await signInWithSupabaseGoogle('/admin');
+    } catch (err: unknown) {
+      setAuthError(parseError(err));
     } finally {
       setAuthLoading(false);
     }
   }
 
-  async function handleLogoutClick() {
-    await fetch('/api/admin/auth/logout', {
-      method: 'POST',
-      headers: authHeaders(false),
-    }).catch(() => {});
-    onAdminLogout();
+  async function handleEmailAdminSignIn(e: FormEvent) {
+    e.preventDefault();
+    setAuthError('');
+    setAuthLoading(true);
+    try {
+      await signInWithSupabaseEmailPassword(adminEmailInput, adminPasswordInput);
+    } catch (err: unknown) {
+      setAuthError(parseError(err));
+    } finally {
+      setAuthLoading(false);
+    }
   }
 
-  async function uploadImageFile(file: File, onUploaded: (url: string) => void) {
-    if (!adminToken) return;
-    const reader = new FileReader();
-    reader.onload = async () => {
-      try {
-        const res = await fetch('/api/admin/upload', {
-          method: 'POST',
-          headers: authHeaders(),
-          body: JSON.stringify({
-            dataUrl: reader.result,
-            filename: file.name.replace(/\.[^.]+$/, ''),
-          }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Upload failed');
-        onUploaded(data.url);
-        showNotice(lang === 'bn' ? 'ফাইল আপলোড সম্পন্ন হয়েছে।' : 'File uploaded successfully.');
-      } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'Upload failed');
-      }
-    };
-    reader.readAsDataURL(file);
+  async function uploadImageFile(
+    file: File,
+    folder: 'products' | 'categories' | 'site' | 'promos',
+    onUploaded: (url: string) => void
+  ) {
+    try {
+      const url = await uploadMediaToStorage(file, folder);
+      onUploaded(url);
+      showNotice(
+        lang === 'bn'
+          ? 'ছবি Supabase Storage-এ আপলোড হয়েছে।'
+          : 'Uploaded to Supabase Storage.'
+      );
+    } catch (err) {
+      setErrorMsg(parseError(err));
+    }
   }
 
   async function handleSaveCms(e: FormEvent) {
     e.preventDefault();
-    if (!cms || !adminToken) return;
+    if (!cms) return;
     try {
-      const res = await fetch('/api/admin/cms', {
-        method: 'PUT',
-        headers: authHeaders(),
-        body: JSON.stringify(cms),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to save CMS');
-      setCms(data.cms);
+      const nextVersions = await saveAdminCms(
+        cms,
+        tracking
+          ? {
+              metaPixelId: tracking.metaPixelId,
+              gtmContainerId: tracking.gtmContainerId,
+              tiktokPixelId: tracking.tiktokPixelId,
+              ga4MeasurementId: tracking.ga4MeasurementId,
+            }
+          : undefined,
+        {
+          label: cmsSnapshotLabel.trim() || undefined,
+          savedBy: adminName || authUser?.email || 'Admin Studio',
+        }
+      );
+      setCmsVersions(nextVersions);
+      setCmsSnapshotLabel('');
       onStorefrontDataChanged();
-      showNotice(lang === 'bn' ? 'ওয়েবসাইট CMS সংরক্ষিত হয়েছে।' : 'Website CMS saved.');
+      showNotice(
+        lang === 'bn'
+          ? 'ওয়েবসাইট CMS ও স্ন্যাপশট সংরক্ষিত হয়েছে।'
+          : 'Website CMS & revision snapshot saved.'
+      );
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Save failed');
+      setErrorMsg(parseError(err));
+    }
+  }
+
+  async function handleRestoreCmsVersion(ver: CmsVersionEntry) {
+    try {
+      const restoredCms: SiteCMSConfig = { ...ver.cms };
+      setCms(restoredCms);
+      const nextVersions = await saveAdminCms(
+        restoredCms,
+        tracking
+          ? {
+              metaPixelId: tracking.metaPixelId,
+              gtmContainerId: tracking.gtmContainerId,
+              tiktokPixelId: tracking.tiktokPixelId,
+              ga4MeasurementId: tracking.ga4MeasurementId,
+            }
+          : undefined,
+        {
+          label: `Restored from: ${ver.label}`,
+          savedBy: adminName || authUser?.email || 'Admin Studio',
+        }
+      );
+      setCmsVersions(nextVersions);
+      onStorefrontDataChanged();
+      showNotice(
+        lang === 'bn'
+          ? `পূর্ববর্তী সংস্করণ "${ver.label}" রিস্টোর করা হয়েছে।`
+          : `Restored CMS revision "${ver.label}".`
+      );
+    } catch (err) {
+      setErrorMsg(parseError(err));
     }
   }
 
   // ---------- CATEGORIES ----------
+  function computeCategoryLevel(parentId?: string | null): number {
+    if (!parentId) return 0;
+    const parent = categories.find((c) => c.id === parentId);
+    return parent ? (parent.level ?? 0) + 1 : 1;
+  }
+
   async function handleCreateCategory(e: FormEvent) {
     e.preventDefault();
-    if (!adminToken || !newCatBn.trim() || !newCatEn.trim()) return;
+    if (!newCatBn.trim() || !newCatEn.trim()) return;
     try {
-      const res = await fetch('/api/admin/categories', {
-        method: 'POST',
-        headers: authHeaders(),
-        body: JSON.stringify({
-          nameBn: newCatBn,
-          nameEn: newCatEn,
-          descriptionBn: newCatDescBn,
-          descriptionEn: newCatDescEn || newCatDescBn,
-          imageUrl: newCatImage,
-        }),
+      const parentId = newCatParentId || null;
+      const created = await saveCategoryInSupabase({
+        slug: newCatEn.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+        parentId,
+        level: computeCategoryLevel(parentId),
+        nameBn: newCatBn,
+        nameEn: newCatEn,
+        descriptionBn: newCatDescBn,
+        descriptionEn: newCatDescEn || newCatDescBn,
+        imageUrl: newCatImage,
+        sortOrder: Number(newCatSortOrder) || categories.length + 1,
+        isActive: newCatIsActive,
+        isCore: false,
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to add category');
-      setCategories((prev) => [...prev, data.category]);
+      setCategories((prev) => [...prev, created].sort((a, b) => a.sortOrder - b.sortOrder));
       setNewCatBn('');
       setNewCatEn('');
       setNewCatDescBn('');
       setNewCatDescEn('');
+      setNewCatParentId('');
       onStorefrontDataChanged();
       showNotice(lang === 'bn' ? 'নতুন ক্যাটাগরি যোগ হয়েছে।' : 'Category added.');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Error creating category');
+      setErrorMsg(parseError(err));
     }
   }
 
   async function handleSaveEditedCategory(e: FormEvent) {
     e.preventDefault();
-    if (!adminToken || !editingCat) return;
+    if (!editingCat) return;
     try {
-      const res = await fetch(`/api/admin/categories/${editingCat.id}`, {
-        method: 'PUT',
-        headers: authHeaders(),
-        body: JSON.stringify(editingCat),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to update category');
+      const normalized: Category = {
+        ...editingCat,
+        level: computeCategoryLevel(editingCat.parentId),
+      };
+      const updated = await saveCategoryInSupabase(normalized);
       setCategories((prev) =>
-        prev
-          .map((c) => (c.id === editingCat.id ? data.category : c))
-          .sort((a, b) => a.sortOrder - b.sortOrder)
+        prev.map((c) => (c.id === editingCat.id ? updated : c)).sort((a, b) => a.sortOrder - b.sortOrder)
       );
       setEditingCat(null);
       onStorefrontDataChanged();
       showNotice(lang === 'bn' ? 'ক্যাটাগরি আপডেট হয়েছে।' : 'Category updated.');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Error updating category');
+      setErrorMsg(parseError(err));
     }
   }
 
-  async function handleDeleteCategory(id: string) {
-    if (!adminToken) return;
-    const res = await fetch(`/api/admin/categories/${id}`, {
-      method: 'DELETE',
-      headers: authHeaders(false),
-    });
-    if (res.ok) {
-      setCategories((prev) => prev.filter((c) => c.id !== id));
+  async function handleDeleteCategory(cat: Category) {
+    if (cat.isCore) {
+      setErrorMsg(
+        lang === 'bn'
+          ? 'মূল ৩টি ক্যাটাগরি মুছে ফেলা যাবে না (নাম বা বিবরণ এডিট করা যাবে)।'
+          : 'Core signature categories are protected by database rules and cannot be deleted.'
+      );
+      return;
+    }
+    try {
+      await deleteCategoryInSupabase(cat.id);
+      setCategories((prev) => prev.filter((c) => c.id !== cat.id));
       onStorefrontDataChanged();
       showNotice('Category removed.');
+    } catch (err) {
+      setErrorMsg(parseError(err));
     }
   }
 
-  // ---------- PRODUCTS (FULL MULTI-VARIANT & MULTI-IMAGE) ----------
+  // ---------- PRODUCTS ----------
+  const topLevelCategories = useMemo(
+    () => categories.filter((c) => !c.parentId || c.level === 0),
+    [categories]
+  );
+
+  const availableSubcategoriesForProd = useMemo(() => {
+    const descIds = new Set(getDescendantCategoryIds(categories, prodCatId));
+    return categories.filter((c) => c.id !== prodCatId && descIds.has(c.id));
+  }, [categories, prodCatId]);
+
   function resetProductForm() {
     setEditingProdId(null);
     setProdTitleBn('');
@@ -363,6 +603,12 @@ export function AdminPortal({
     setProdSubEn('');
     setProdDescBn('');
     setProdDescEn('');
+    setProdSeoTitle('');
+    setProdSeoDesc('');
+    setProdTagsText('');
+    setProdSizesText('');
+    setProdColorsText('');
+    setProdSubcategoryId('');
     setProdPrice(2500);
     setProdComparePrice('');
     setProdSku(`FC-${Math.floor(100 + Math.random() * 900)}`);
@@ -380,7 +626,13 @@ export function AdminPortal({
     setProdSubEn(p.subtitleEn);
     setProdDescBn(p.descriptionBn);
     setProdDescEn(p.descriptionEn);
+    setProdSeoTitle(p.seoTitle || '');
+    setProdSeoDesc(p.seoDescription || '');
+    setProdTagsText((p.tags || []).join(', '));
+    setProdSizesText((p.sizes || []).join(', '));
+    setProdColorsText((p.colors || []).join(', '));
     setProdCatId(p.categoryId);
+    setProdSubcategoryId(p.subcategoryId || '');
     setProdPrice(p.priceBDT);
     setProdComparePrice(p.compareAtPriceBDT ? String(p.compareAtPriceBDT) : '');
     setProdSku(p.sku);
@@ -400,145 +652,238 @@ export function AdminPortal({
 
   async function handleSaveProduct(e: FormEvent) {
     e.preventDefault();
-    if (!adminToken || !prodTitleBn.trim() || !prodTitleEn.trim()) return;
+    if (!prodTitleBn.trim() || !prodTitleEn.trim()) return;
     const validVariants = prodVariants.filter((v) => v.labelEn.trim() || v.labelBn.trim());
     if (validVariants.length === 0) {
       setErrorMsg('Product must have at least one variant.');
       return;
     }
 
-    const payload = {
-      categoryId: prodCatId,
-      titleBn: prodTitleBn,
-      titleEn: prodTitleEn,
-      subtitleBn: prodSubBn,
-      subtitleEn: prodSubEn,
-      descriptionBn: prodDescBn,
-      descriptionEn: prodDescEn,
-      sku: prodSku,
-      priceBDT: Number(prodPrice),
-      compareAtPriceBDT: prodComparePrice ? Number(prodComparePrice) : undefined,
-      images: prodImages,
-      variants: validVariants.map((v) => ({
-        ...v,
-        stock: Math.max(0, Number(v.stock) || 0),
-        priceDeltaBDT: Number(v.priceDeltaBDT) || 0,
-      })),
-      featured: prodFeatured,
-      isActive: prodIsActive,
-    };
+    const tags = prodTagsText
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 20);
+
+    const sizes = prodSizesText
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 20);
+
+    const colors = prodColorsText
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 20);
 
     try {
-      const url = editingProdId ? `/api/admin/products/${editingProdId}` : '/api/admin/products';
-      const method = editingProdId ? 'PUT' : 'POST';
-      const res = await fetch(url, {
-        method,
-        headers: authHeaders(),
-        body: JSON.stringify(payload),
+      const saved = await saveProductInSupabase({
+        id: editingProdId || undefined,
+        slug: prodTitleEn.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+        categoryId: prodCatId,
+        subcategoryId: prodSubcategoryId || undefined,
+        titleBn: prodTitleBn,
+        titleEn: prodTitleEn,
+        subtitleBn: prodSubBn,
+        subtitleEn: prodSubEn,
+        descriptionBn: prodDescBn,
+        descriptionEn: prodDescEn,
+        seoTitle: prodSeoTitle,
+        seoDescription: prodSeoDesc,
+        tags,
+        sizes,
+        colors,
+        sku: prodSku,
+        priceBDT: Number(prodPrice),
+        compareAtPriceBDT: prodComparePrice ? Number(prodComparePrice) : undefined,
+        images: prodImages,
+        variants: validVariants.map((v) => ({
+          ...v,
+          stock: Math.max(0, Number(v.stock) || 0),
+          priceDeltaBDT: Number(v.priceDeltaBDT) || 0,
+        })),
+        featured: prodFeatured,
+        isActive: prodIsActive,
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Product save failed');
+
       if (editingProdId) {
-        setProducts((prev) => prev.map((x) => (x.id === editingProdId ? data.product : x)));
+        setProducts((prev) => prev.map((x) => (x.id === editingProdId ? saved : x)));
       } else {
-        setProducts((prev) => [data.product, ...prev]);
+        setProducts((prev) => [saved, ...prev]);
       }
       resetProductForm();
       onStorefrontDataChanged();
       showNotice(
-        lang === 'bn' ? 'প্রোডাক্ট সংরক্ষিত হয়েছে।' : 'Product saved with all variants & images.'
+        lang === 'bn'
+          ? 'প্রোডাক্ট ও স্টক সংরক্ষিত হয়েছে।'
+          : 'Product & live stock saved.'
       );
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Error saving product');
+      setErrorMsg(parseError(err));
     }
   }
 
   async function handleDeleteProduct(id: string) {
-    if (!adminToken) return;
-    const res = await fetch(`/api/admin/products/${id}`, {
-      method: 'DELETE',
-      headers: authHeaders(false),
-    });
-    if (res.ok) {
+    try {
+      await deleteProductInSupabase(id);
       setProducts((prev) => prev.filter((p) => p.id !== id));
       onStorefrontDataChanged();
       showNotice('Product deleted.');
+    } catch (err) {
+      setErrorMsg(parseError(err));
     }
   }
 
   // ---------- PROMO PAGES ----------
   async function handleCreatePromo(e: FormEvent) {
     e.preventDefault();
-    if (!adminToken || !newPromoTitleBn.trim() || !newPromoTitleEn.trim() || !newPromoProductId)
-      return;
-    const res = await fetch('/api/admin/promo-pages', {
-      method: 'POST',
-      headers: authHeaders(),
-      body: JSON.stringify({
+    if (!newPromoTitleBn.trim() || !newPromoTitleEn.trim() || !newPromoProductId) return;
+    const prod = products.find((p) => p.id === newPromoProductId);
+    try {
+      const created = await savePromoPageInSupabase({
+        slug: newPromoTitleEn.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
         titleBn: newPromoTitleBn,
         titleEn: newPromoTitleEn,
+        eyebrowBn: 'বিশেষ প্রমোশনাল অফার',
+        eyebrowEn: 'Exclusive Campaign Offer',
+        subtitleBn: prod?.subtitleBn || '',
+        subtitleEn: prod?.subtitleEn || '',
         productId: newPromoProductId,
         offerPriceBDT: Number(newPromoPrice) || 3500,
         benefitsBn: ['সারা দেশে দ্রুত ডেলিভারি', 'অরিজিনাল মানের গ্যারান্টি'],
         benefitsEn: ['Fast nationwide delivery', 'Authentic atelier quality guarantee'],
-      }),
-    });
-    const data = await res.json();
-    if (res.ok) {
-      setPromoPages((prev) => [data.promoPage, ...prev]);
+        heroImageUrl: prod?.images[0] || '/src/assets/images/fuglu_dress_emerald_1796247328962.jpg',
+        promoVideoCaptionBn: 'সীমিত সময়ের বুটিক অফার',
+        promoVideoCaptionEn: 'Limited seasonal boutique offer',
+        isPublished: true,
+      });
+      setPromoPages((prev) => [created, ...prev]);
       setNewPromoTitleBn('');
       setNewPromoTitleEn('');
       onStorefrontDataChanged();
       showNotice('Promo funnel created.');
-    } else {
-      setErrorMsg(data.error || 'Failed to create promo page');
+    } catch (err) {
+      setErrorMsg(parseError(err));
     }
   }
 
   async function handleDeletePromo(id: string) {
-    if (!adminToken) return;
-    const res = await fetch(`/api/admin/promo-pages/${id}`, {
-      method: 'DELETE',
-      headers: authHeaders(false),
-    });
-    if (res.ok) {
+    try {
+      await deletePromoPageInSupabase(id);
       setPromoPages((prev) => prev.filter((p) => p.id !== id));
       onStorefrontDataChanged();
       showNotice('Promo funnel deleted.');
+    } catch (err) {
+      setErrorMsg(parseError(err));
     }
   }
 
-  // ---------- ORDERS & INQUIRIES ----------
+  // ---------- PROMO CODES CRUD ----------
+  function resetPromoCodeForm() {
+    setEditingCodeId(null);
+    setCodeValue('');
+    setCodeDescBn('');
+    setCodeDescEn('');
+    setCodePercent(10);
+    setCodeMinOrder(2000);
+    setCodeMaxDiscount('1500');
+    setCodeUsageLimit('250');
+    setCodeExpiresAt('2027-12-31');
+    setCodeIsActive(true);
+  }
+
+  function startEditPromoCode(pc: PromoCode) {
+    setEditingCodeId(pc.id);
+    setCodeValue(pc.code);
+    setCodeDescBn(pc.descriptionBn);
+    setCodeDescEn(pc.descriptionEn);
+    setCodePercent(pc.discountPercent);
+    setCodeMinOrder(pc.minOrderBDT);
+    setCodeMaxDiscount(pc.maxDiscountBDT ? String(pc.maxDiscountBDT) : '');
+    setCodeUsageLimit(pc.usageLimit ? String(pc.usageLimit) : '');
+    setCodeExpiresAt(pc.expiresAt ? pc.expiresAt.slice(0, 10) : '2027-12-31');
+    setCodeIsActive(pc.isActive);
+  }
+
+  async function handleSavePromoCode(e: FormEvent) {
+    e.preventDefault();
+    if (!codeValue.trim()) return;
+    try {
+      const existing = editingCodeId ? promoCodes.find((x) => x.id === editingCodeId) : undefined;
+      const saved = await savePromoCodeInSupabase({
+        id: editingCodeId || undefined,
+        code: codeValue.trim().toUpperCase(),
+        descriptionBn: codeDescBn || `${codePercent}% ছাড়`,
+        descriptionEn: codeDescEn || `${codePercent}% off order`,
+        discountPercent: Number(codePercent) || 10,
+        minOrderBDT: Number(codeMinOrder) || 0,
+        maxDiscountBDT: codeMaxDiscount ? Number(codeMaxDiscount) : undefined,
+        startsAt: existing?.startsAt || new Date().toISOString(),
+        expiresAt: codeExpiresAt
+          ? `${codeExpiresAt}T23:59:59.000Z`
+          : '2027-12-31T23:59:59.000Z',
+        usageLimit: codeUsageLimit ? Number(codeUsageLimit) : undefined,
+        usedCount: existing?.usedCount ?? 0,
+        isActive: codeIsActive,
+      });
+      if (editingCodeId) {
+        setPromoCodes((prev) => prev.map((x) => (x.id === editingCodeId ? saved : x)));
+      } else {
+        setPromoCodes((prev) => [saved, ...prev]);
+      }
+      resetPromoCodeForm();
+      onStorefrontDataChanged();
+      showNotice(
+        lang === 'bn'
+          ? `প্রমো কোড ${saved.code} সংরক্ষিত হয়েছে।`
+          : `Promo code ${saved.code} saved.`
+      );
+    } catch (err) {
+      setErrorMsg(parseError(err));
+    }
+  }
+
+  async function handleDeletePromoCode(id: string) {
+    try {
+      await deletePromoCodeInSupabase(id);
+      setPromoCodes((prev) => prev.filter((x) => x.id !== id));
+      onStorefrontDataChanged();
+      showNotice('Promo code deleted.');
+    } catch (err) {
+      setErrorMsg(parseError(err));
+    }
+  }
+
+  // ---------- ORDERS & SUPPORT TICKETS ----------
   async function handleOrderUpdate(
-    orderId: string,
+    order: Order,
     patch: { status?: OrderStatus; paymentVerificationStatus?: PaymentVerificationStatus }
   ) {
-    if (!adminToken) return;
-    const res = await fetch(`/api/admin/orders/${orderId}`, {
-      method: 'PATCH',
-      headers: authHeaders(),
-      body: JSON.stringify(patch),
-    });
-    const data = await res.json();
-    if (res.ok) {
-      setOrders((prev) => prev.map((o) => (o.id === orderId ? data.order : o)));
-      showNotice('Order updated.');
-    } else {
-      setErrorMsg(data.error || 'Failed to update order');
+    try {
+      await updateOrderStatusInSupabase({
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        status: patch.status,
+        paymentVerificationStatus: patch.paymentVerificationStatus,
+      });
+      setOrders((prev) => prev.map((o) => (o.id === order.id ? { ...o, ...patch } : o)));
+      if (inspectOrder?.id === order.id) {
+        setInspectOrder({ ...inspectOrder, ...patch });
+      }
+      showNotice('Order status synced to Orders & Tracking.');
+    } catch (err) {
+      setErrorMsg(parseError(err));
     }
   }
 
-  async function handleInquiryStatus(id: string, status: ContactInquiry['status']) {
-    if (!adminToken) return;
-    const res = await fetch(`/api/admin/inquiries/${id}`, {
-      method: 'PATCH',
-      headers: authHeaders(),
-      body: JSON.stringify({ status }),
-    });
-    const data = await res.json();
-    if (res.ok) {
-      setContactInquiries((prev) => prev.map((i) => (i.id === id ? data.inquiry : i)));
-      showNotice('Inquiry status updated.');
+  async function handleTicketStatus(ticketId: string, status: SupportTicket['status']) {
+    try {
+      await updateSupportTicketStatusInSupabase(ticketId, status);
+      setSupportTickets((prev) => prev.map((t) => (t.id === ticketId ? { ...t, status } : t)));
+      showNotice('Support ticket status updated.');
+    } catch (err) {
+      setErrorMsg(parseError(err));
     }
   }
 
@@ -548,6 +893,8 @@ export function AdminPortal({
       'CustomerName',
       'Phone',
       'City',
+      'PromoCode',
+      'DiscountBDT',
       'PaymentMethod',
       'PaymentVerification',
       'Status',
@@ -559,6 +906,8 @@ export function AdminPortal({
       `"${o.customerName.replace(/"/g, '""')}"`,
       `"${o.customerPhone}"`,
       `"${o.city.replace(/"/g, '""')}"`,
+      o.promoCode || '',
+      String(o.discountBDT || 0),
       o.paymentMethod,
       o.paymentVerificationStatus || 'pending_cod',
       o.status,
@@ -575,184 +924,169 @@ export function AdminPortal({
     URL.revokeObjectURL(url);
   }
 
-  // ---------- TRACKING & AI ----------
-  async function handleSaveTracking(e: FormEvent) {
+  // ---------- TRACKING & CLOUDFLARE WORKER AGENTS ----------
+  async function handleSaveIntegrations(e: FormEvent) {
     e.preventDefault();
-    if (!tracking || !adminToken) return;
-    const res = await fetch('/api/admin/tracking', {
-      method: 'PUT',
-      headers: authHeaders(),
-      body: JSON.stringify(tracking),
-    });
-    const data = await res.json();
-    if (res.ok) {
-      setTracking(data.tracking);
-      onStorefrontDataChanged();
-      showNotice('Tracking configuration saved.');
-    } else {
-      setErrorMsg(data.error || 'Failed to save tracking');
-    }
-  }
-
-  async function handleSaveAiConfig(e: FormEvent) {
-    e.preventDefault();
-    if (!aiConfig || !adminToken) return;
-    const res = await fetch('/api/admin/ai-config', {
-      method: 'PUT',
-      headers: authHeaders(),
-      body: JSON.stringify(aiConfig),
-    });
-    const data = await res.json();
-    if (res.ok) {
-      setAiConfig(data.aiConfig);
-      setEnvSecretConfigured(Boolean(data.envSecretConfigured));
-      setMaskedSecretPreview(data.maskedSecretPreview || '');
-      onStorefrontDataChanged();
-      showNotice('AI provider configuration saved.');
-    } else {
-      setErrorMsg(data.error || 'Failed to save AI configuration');
-    }
-  }
-
-  async function handleTestAiConnection() {
-    if (!adminToken) return;
-    setAiBusy(true);
-    setErrorMsg('');
+    if (!tracking || !agentConfig || !cms) return;
     try {
-      const res = await fetch('/api/admin/ai/test', {
-        method: 'POST',
-        headers: authHeaders(),
-        body: JSON.stringify({ lang }),
-      });
-      const data = await res.json();
-      if (data.aiConfig) setAiConfig(data.aiConfig);
-      if (!res.ok) throw new Error(data.error || 'Test failed');
-      setAiOutput(`[Connected: ${data.provider} / ${data.model}]\n${data.text}`);
-      showNotice('AI provider connection verified.');
+      await saveAdminIntegrations({ tracking, agentConfig, cms });
+      onStorefrontDataChanged();
+      showNotice('Tracking & Agent settings saved to Supabase.');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'AI connection test failed');
-    } finally {
-      setAiBusy(false);
+      setErrorMsg(parseError(err));
     }
   }
 
-  async function handleSaveAgentConfig(e: FormEvent) {
-    e.preventDefault();
-    if (!agentConfig || !adminToken) return;
-    const res = await fetch('/api/admin/agent-config', {
-      method: 'PUT',
-      headers: authHeaders(),
-      body: JSON.stringify(agentConfig),
-    });
-    const data = await res.json();
-    if (res.ok) {
-      setAgentConfig(data.agentConfig);
-      onStorefrontDataChanged();
-      showNotice('Agent governance & permissions saved.');
-    } else {
-      setErrorMsg(data.error || 'Failed to save agent configuration');
-    }
-  }
-
-  async function handleRunAgentTool(toolName: string, args?: Record<string, unknown>) {
-    if (!adminToken) return;
-    setAiBusy(true);
+  async function handleTestCapiRelay() {
+    setCapiTestOutput('Sending server-side Meta CAPI test event...');
     try {
-      const res = await fetch('/api/admin/agent-a/tool', {
+      const eventId = `test-${Date.now()}`;
+      const res = await fetch('/api/tracking/meta-capi', {
         method: 'POST',
-        headers: authHeaders(),
-        body: JSON.stringify({ toolName, args: args || {} }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Agent tool error');
-      if (data.agentAuditLogs) setAgentAuditLogs(data.agentAuditLogs);
-      if (data.agentApprovals) setAgentApprovals(data.agentApprovals);
-      if (data.products) setProducts(data.products);
-      if (data.orders) setOrders(data.orders);
-      if (data.cms) setCms(data.cms);
-      setAgentCommandOutput(
-        `[${data.status.toUpperCase()}] ${data.message}${data.data ? '\n' + JSON.stringify(data.data, null, 2) : ''}`
-      );
-      onStorefrontDataChanged();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Agent execution error');
-    } finally {
-      setAiBusy(false);
-    }
-  }
-
-  async function handleRunAgentCommand(instruction: string) {
-    if (!adminToken || !instruction.trim()) return;
-    setAiBusy(true);
-    try {
-      const res = await fetch('/api/admin/agent-a/command', {
-        method: 'POST',
-        headers: authHeaders(),
-        body: JSON.stringify({ instruction, lang }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Agent command failed');
-      if (data.agentAuditLogs) setAgentAuditLogs(data.agentAuditLogs);
-      if (data.agentApprovals) setAgentApprovals(data.agentApprovals);
-      if (data.products) setProducts(data.products);
-      if (data.orders) setOrders(data.orders);
-      if (data.cms) setCms(data.cms);
-      setAgentCommandOutput(
-        `[${data.status.toUpperCase()}] ${data.message}${data.data ? '\n' + JSON.stringify(data.data, null, 2) : ''}`
-      );
-      onStorefrontDataChanged();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Agent command failed');
-    } finally {
-      setAiBusy(false);
-    }
-  }
-
-  async function handleApprovalDecision(approvalId: string, decision: 'approved' | 'rejected') {
-    if (!adminToken) return;
-    const res = await fetch(`/api/admin/agent-a/approvals/${approvalId}/decision`, {
-      method: 'POST',
-      headers: authHeaders(),
-      body: JSON.stringify({ decision }),
-    });
-    const data = await res.json();
-    if (res.ok) {
-      if (data.agentAuditLogs) setAgentAuditLogs(data.agentAuditLogs);
-      if (data.agentApprovals) setAgentApprovals(data.agentApprovals);
-      if (data.products) setProducts(data.products);
-      if (data.orders) setOrders(data.orders);
-      if (data.cms) setCms(data.cms);
-      onStorefrontDataChanged();
-      showNotice(data.message || `Approval ${decision}.`);
-    } else {
-      setErrorMsg(data.error || 'Failed to resolve approval');
-    }
-  }
-
-  async function handleGenerateAiCopy(e: FormEvent) {
-    e.preventDefault();
-    if (!adminToken || !aiTopic.trim()) return;
-    setAiBusy(true);
-    setErrorMsg('');
-    try {
-      const res = await fetch('/api/admin/ai/generate-copy', {
-        method: 'POST',
-        headers: authHeaders(),
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          mode: aiMode,
-          topic: aiTopic,
-          categoryName: categories[0]?.nameEn || 'Luxury Boutique',
-          lang,
+          eventName: 'PageView',
+          eventId,
+          eventSourceUrl: window.location.href,
+          valueBDT: 0,
+          currency: 'BDT',
+          userData: { email: authUser?.email || undefined },
         }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'AI generation failed');
-      setAiOutput(data.text);
+      void trackStoreEvent({ eventName: 'PageView', contentName: 'Admin CAPI Diagnostic' });
+      setCapiTestOutput(JSON.stringify(data, null, 2));
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'AI generation failed');
+      setCapiTestOutput(parseError(err));
+    }
+  }
+
+  async function callAgentA(payload: Record<string, unknown>) {
+    if (!authUser) throw new Error('Admin Supabase session required.');
+    const idToken = await authUser.getIdToken();
+    const includeMockContext = isLocalMockModeEnabled() && isMockUserObject(authUser);
+    const res = await fetch('/api/agent-a', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        ...payload,
+        ...(includeMockContext
+          ? {
+              // TODO: REMOVE BEFORE PRODUCTION — Supply live catalog context for mock test mode
+              mockContext: {
+                products,
+                categories,
+              },
+            }
+          : {}),
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Agent A request failed.');
+    return data;
+  }
+
+  async function handleTestWorkerAi() {
+    setAiBusy(true);
+    setErrorMsg('');
+    try {
+      const data = await callAgentA({ action: 'test_connection', lang });
+      setWorkerStatusText(`[Connected · ${data.model}] ${data.text}`);
+      showNotice('Agent A Cloudflare Worker connection verified.');
+    } catch (err) {
+      setErrorMsg(parseError(err));
     } finally {
       setAiBusy(false);
     }
+  }
+
+  async function handleRunAgentCommand(instruction: string, confirmHighRisk = false) {
+    if (!instruction.trim()) return;
+    setAiBusy(true);
+    setErrorMsg('');
+    try {
+      const data = await callAgentA({
+        action: 'cms_command',
+        instruction,
+        lang,
+        confirmHighRisk,
+      });
+
+      if (data.requiresApproval && !confirmHighRisk) {
+        setPendingAgentApproval({
+          instruction,
+          commandType: String(data.commandType || 'high_risk'),
+          message: String(
+            data.message || 'This high-risk command modifies or removes live catalog data.'
+          ),
+        });
+        setAgentCommandOutput(
+          `[approval_required · ${data.commandType || 'high_risk'}] ${data.message}`
+        );
+        return;
+      }
+
+      setPendingAgentApproval(null);
+      let executed = Boolean(data.executed);
+      let updatedStoreLabel = executed ? ' (Supabase Updated)' : '';
+
+      // TODO: REMOVE BEFORE PRODUCTION — Apply mock plan against local mockStore
+      if (isLocalMockModeEnabled() && data.mockPlan) {
+        const applied = mockApplyAgentACommand(data.mockPlan as AgentACommandPlan);
+        executed = applied.executed;
+        updatedStoreLabel = applied.executed ? ' (Mock Store Updated)' : '';
+      }
+
+      setAgentCommandOutput(
+        `[${data.commandType || 'response'}] ${data.message}${updatedStoreLabel}`
+      );
+      if (executed) {
+        await loadDashboard();
+        onStorefrontDataChanged();
+      }
+    } catch (err) {
+      setErrorMsg(parseError(err));
+    } finally {
+      setAiBusy(false);
+    }
+  }
+
+  async function handleGenerateSeoPack(e: FormEvent) {
+    e.preventDefault();
+    if (!seoTopic.trim()) return;
+    setAiBusy(true);
+    setErrorMsg('');
+    try {
+      const data = await callAgentA({
+        action: 'generate_seo',
+        topic: seoTopic,
+        categoryName: seoCategoryName,
+        lang,
+      });
+      setGeneratedSeoPack(data.seoPack as GeneratedSeoPack);
+      showNotice('SEO copy & metadata pack generated via Gemini.');
+    } catch (err) {
+      setErrorMsg(parseError(err));
+    } finally {
+      setAiBusy(false);
+    }
+  }
+
+  function handleApplySeoPackToProductForm(pack: GeneratedSeoPack) {
+    setProdTitleBn(pack.titleBn);
+    setProdTitleEn(pack.titleEn);
+    setProdSubBn(pack.subtitleBn);
+    setProdSubEn(pack.subtitleEn);
+    setProdDescBn(pack.descriptionBn);
+    setProdDescEn(pack.descriptionEn);
+    setProdSeoTitle(pack.seoTitle);
+    setProdSeoDesc(pack.seoDescription);
+    setProdTagsText((pack.tags || []).join(', '));
+    setActiveTab('catalog');
+    showNotice('SEO pack pre-filled into the Product Form.');
   }
 
   async function handleRenderPromoReel(product: Product) {
@@ -792,7 +1126,7 @@ export function AdminPortal({
       const totalFrames = 72;
       for (let f = 0; f < totalFrames; f++) {
         const progress = f / totalFrames;
-        ctx.fillStyle = '#0B1211';
+        ctx.fillStyle = '#11110F';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
 
         const zoom = 1 + progress * 0.08;
@@ -801,20 +1135,20 @@ export function AdminPortal({
         ctx.drawImage(img, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
 
         const grad = ctx.createLinearGradient(0, canvas.height * 0.45, 0, canvas.height);
-        grad.addColorStop(0, 'rgba(11,18,17,0)');
-        grad.addColorStop(1, 'rgba(11,18,17,0.92)');
+        grad.addColorStop(0, 'rgba(17,17,15,0)');
+        grad.addColorStop(1, 'rgba(17,17,15,0.92)');
         ctx.fillStyle = grad;
         ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-        ctx.fillStyle = '#CE8B73';
+        ctx.fillStyle = '#C8A45D';
         ctx.font = '600 18px sans-serif';
-        ctx.fillText('FUGLU COLLECTION · ATELIER REEL', 36, canvas.height - 96);
+        ctx.fillText('FUGLU COLLECTION · ELEGANCE IN EVERY THREAD', 36, canvas.height - 96);
 
-        ctx.fillStyle = '#F4EFE6';
+        ctx.fillStyle = '#F3EEE3';
         ctx.font = '600 28px serif';
         ctx.fillText(product.titleEn.slice(0, 38), 36, canvas.height - 58);
 
-        ctx.fillStyle = '#CE8B73';
+        ctx.fillStyle = '#C8A45D';
         ctx.font = '600 22px monospace';
         ctx.fillText(`BDT ${product.priceBDT.toLocaleString()}`, 36, canvas.height - 24);
 
@@ -825,7 +1159,7 @@ export function AdminPortal({
       setVideoUrl(url);
       showNotice(lang === 'bn' ? 'প্রমোশনাল ভিডিও রিল তৈরি হয়েছে!' : 'Promo video reel rendered!');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Reel render failed');
+      setErrorMsg(parseError(err));
     } finally {
       setRenderingReel(false);
     }
@@ -836,124 +1170,158 @@ export function AdminPortal({
     [products]
   );
 
-  const pendingApprovalsCount = useMemo(
-    () => agentApprovals.filter((a) => a.status === 'pending').length,
-    [agentApprovals]
+  const openTicketsCount = useMemo(
+    () => supportTickets.filter((t) => t.status !== 'resolved').length,
+    [supportTickets]
   );
 
-  // ---------- UNAUTHENTICATED ADMIN GATE ----------
-  if (!adminToken) {
-    const isFirstRunSetup = Boolean(
-      authStatus && !authStatus.usesEnvPasscode && !authStatus.hasAdminClaimed
-    );
-
+  // ---------- ADMIN AUTH GATE (SUPABASE AUTH + RBAC) ----------
+  if (!authUser || !isAdmin) {
     return (
       <div className="max-w-md mx-auto px-6 py-16">
         <SectionReveal>
-          <div className="atelier-panel atelier-surface-glow border-[#CE8B73]/30 p-7 sm:p-8 space-y-6 atelier-card-shadow">
+          <div className="atelier-panel border-[#C8A45D]/40 p-7 sm:p-8 space-y-6 atelier-card-shadow">
             <div className="space-y-2">
-              <div className="flex items-center gap-2 text-[11px] text-[#CE8B73] uppercase tracking-[0.2em] font-sans-ui">
+              <div className="flex items-center gap-2 text-[11px] text-[#8F6E2C] uppercase tracking-[0.2em] font-sans-ui font-semibold">
                 <ShieldCheck className="w-4 h-4" />
-                <span>{lang === 'bn' ? 'সেপারেটেড অ্যাডমিন CMS' : 'Dedicated Admin CMS Gate'}</span>
+                <span>{lang === 'bn' ? 'সেপারেটেড অ্যাডমিন CMS' : 'Dedicated Admin RBAC Gate'}</span>
               </div>
-              <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[#F4EFE6]">
-                {isFirstRunSetup
-                  ? lang === 'bn'
-                    ? 'প্রথমবার অ্যাডমিন অ্যাকাউন্ট সেটআপ করুন'
-                    : 'Claim First-Run Admin Account'
-                  : lang === 'bn'
-                    ? 'অ্যাডমিন CMS লগইন'
-                    : 'Admin CMS Sign In'}
+              <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[#11110F]">
+                {lang === 'bn' ? 'অ্যাডমিন CMS স্টুডিও' : 'FUGLU Admin CMS Studio'}
               </h1>
-              <p className="text-xs text-[#A9A297] leading-relaxed">
-                {isFirstRunSetup
-                  ? lang === 'bn'
-                    ? 'ওয়েবসাইটের লোগো, ক্যাটাগরি, প্রোডাক্ট, পেমেন্ট ও AI নিয়ন্ত্রণের জন্য আপনার অ্যাডমিন অ্যাকাউন্ট সেট করুন।'
-                    : 'Create your private Admin CMS credentials to manage brand assets, categories, products, payments, and AI providers.'
-                  : lang === 'bn'
-                    ? 'কাস্টমার লগইন থেকে সম্পূর্ণ আলাদা অ্যাডমিন সেশনে প্রবেশ করুন।'
-                    : 'Sign in with your administrator credentials to unlock full-site CMS controls.'}
+              <p className="text-xs text-[#5A5750] leading-relaxed">
+                {lang === 'bn'
+                  ? 'শুধুমাত্র Supabase admins টেবিলে নিবন্ধিত অনুমোদিত অ্যাডমিন অ্যাকাউন্ট দিয়ে লগইন করুন।'
+                  : 'Sign in with an authorized administrator account registered in Supabase admins.'}
               </p>
             </div>
 
             {authError && (
-              <div className="p-3.5 rounded-lg bg-red-950/50 border border-red-400/30 text-xs text-red-200">
+              <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
                 {authError}
               </div>
             )}
 
-            <form onSubmit={handleAdminAuth} className="space-y-4">
-              {isFirstRunSetup && (
-                <div>
-                  <label className="block text-xs text-[#A9A297] mb-1.5" htmlFor="adm-name">
-                    Admin Name
-                  </label>
-                  <input
-                    id="adm-name"
-                    required
-                    value={authName}
-                    onChange={(e) => setAuthName(e.target.value)}
-                    className="atelier-input"
-                  />
+            {authUser && !isAdmin ? (
+              <div className="space-y-4">
+                <div className="p-4 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 space-y-1.5">
+                  <div className="flex items-center gap-2 font-semibold text-red-900">
+                    <ShieldAlert className="w-4 h-4" />
+                    <span>{lang === 'bn' ? 'অ্যাডমিন অনুমতি নেই' : 'Administrator Access Denied'}</span>
+                  </div>
+                  <p className="leading-relaxed">
+                    Signed in as <span className="font-mono-num">{authUser.email}</span>, which
+                    does not hold an admin role in Supabase.
+                  </p>
                 </div>
-              )}
-
-              {(!authStatus?.usesEnvPasscode || authStatus?.hasAdminClaimed) && (
-                <div>
-                  <label className="block text-xs text-[#A9A297] mb-1.5" htmlFor="adm-email">
-                    Admin Email
-                  </label>
-                  <input
-                    id="adm-email"
-                    type="email"
-                    required
-                    value={authEmail}
-                    onChange={(e) => setAuthEmail(e.target.value)}
-                    className="atelier-input"
-                  />
-                </div>
-              )}
-
-              <div>
-                <label className="block text-xs text-[#A9A297] mb-1.5" htmlFor="adm-pass">
-                  {authStatus?.usesEnvPasscode && !authStatus?.hasAdminClaimed
-                    ? 'Admin Passcode'
-                    : 'Password (min 6 chars)'}
-                </label>
-                <input
-                  id="adm-pass"
-                  type="password"
-                  required
-                  minLength={6}
-                  value={authPassword}
-                  onChange={(e) => setAuthPassword(e.target.value)}
-                  className="atelier-input"
-                />
+                <button
+                  type="button"
+                  onClick={onAdminLogout}
+                  className="atelier-btn-secondary w-full py-3 text-xs"
+                >
+                  {lang === 'bn' ? 'সাইন-আউট করে অন্য অ্যাকাউন্ট ব্যবহার করুন' : 'Sign Out & Switch Account'}
+                </button>
               </div>
+            ) : (
+              <div className="space-y-3">
+                <button
+                  type="button"
+                  disabled={authLoading}
+                  onClick={handleGoogleAdminSignIn}
+                  className="atelier-btn-primary w-full py-3.5 text-sm flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  <span>
+                    {authLoading
+                      ? '...'
+                      : lang === 'bn'
+                        ? 'অ্যাডমিন Google দিয়ে প্রবেশ করুন'
+                        : 'Sign In with Admin Google'}
+                  </span>
+                </button>
 
-              <button
-                type="submit"
-                disabled={authLoading}
-                className="atelier-btn-primary w-full py-3 text-sm disabled:opacity-50"
-              >
-                {authLoading
-                  ? '...'
-                  : isFirstRunSetup
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthError('');
+                    setShowEmailLogin((prev) => !prev);
+                  }}
+                  className="atelier-btn-secondary w-full py-2.5 text-xs"
+                >
+                  {showEmailLogin
                     ? lang === 'bn'
-                      ? 'অ্যাডমিন অ্যাকাউন্ট তৈরি করুন'
-                      : 'Claim Admin & Enter CMS'
+                      ? 'ইমেইল ফর্ম লুকান'
+                      : 'Hide Email Sign-In'
                     : lang === 'bn'
-                      ? 'অ্যাডমিন প্যানেলে প্রবেশ করুন'
-                      : 'Enter Admin CMS'}
-              </button>
-            </form>
+                      ? 'অ্যাডমিন ইমেইল ও পাসওয়ার্ড দিয়ে লগইন'
+                      : 'Sign In with Admin Email & Password'}
+                </button>
+
+                {showEmailLogin && (
+                  <form
+                    onSubmit={handleEmailAdminSignIn}
+                    className="p-4 rounded-xl bg-[#F3EEE3] border border-[#11110F]/12 space-y-3"
+                  >
+                    <input
+                      type="email"
+                      required
+                      value={adminEmailInput}
+                      onChange={(e) => setAdminEmailInput(e.target.value)}
+                      placeholder="admin@fuglucollection.com"
+                      className="atelier-input text-xs py-2"
+                    />
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={adminPasswordInput}
+                      onChange={(e) => setAdminPasswordInput(e.target.value)}
+                      placeholder="Password"
+                      className="atelier-input text-xs py-2"
+                    />
+                    <button
+                      type="submit"
+                      disabled={authLoading}
+                      className="atelier-btn-primary w-full py-2.5 text-xs disabled:opacity-50"
+                    >
+                      {authLoading
+                        ? '...'
+                        : lang === 'bn'
+                          ? 'অ্যাডমিন সাইন-ইন'
+                          : 'Sign In as Admin'}
+                    </button>
+                  </form>
+                )}
+
+                {isLocalMockModeEnabled() && (
+                  /* TODO: REMOVE BEFORE PRODUCTION — Local Test Mode Admin Sign-In */
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthError('');
+                      setMockSessionRole('admin');
+                    }}
+                    className="atelier-btn-primary w-full py-3.5 px-4 text-xs flex items-center justify-center gap-2 bg-[#1B2A4A] text-[#F3EEE3] hover:bg-[#1B2A4A]/90 border border-[#C8A45D]/40"
+                  >
+                    <Sparkles className="w-4 h-4 text-[#C8A45D]" />
+                    <span>
+                      {lang === 'bn'
+                        ? '🚀 ডেমো অ্যাডমিন মোড (পাসওয়ার্ড প্রয়োজন নেই)'
+                        : '🚀 Enter Demo Admin Mode (No Password Needed)'}
+                    </span>
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         </SectionReveal>
       </div>
     );
   }
 
-  const totalRevenue = orders.reduce((s, o) => s + o.totalBDT, 0);
+  const totalRevenue = orderAnalytics?.totalRevenue ?? orders.reduce((s, o) => s + o.totalBDT, 0);
+  const totalOrdersCount = orderAnalytics?.totalOrders ?? ordersTotal;
+  const totalCustomersCount = orderAnalytics?.totalCustomers ?? customersTotal;
 
   const tabs: {
     id: AdminTab;
@@ -963,9 +1331,14 @@ export function AdminPortal({
   }[] = [
     {
       id: 'orders',
-      label: lang === 'bn' ? 'অর্ডার, ক্রেতা ও ইনবক্স' : 'Orders & Inbox',
+      label: lang === 'bn' ? 'অর্ডার, ক্রেতা ও টিকেট' : 'Orders & Inbox',
       icon: LayoutDashboard,
-      count: orders.length,
+      count: totalOrdersCount,
+    },
+    {
+      id: 'analytics',
+      label: lang === 'bn' ? 'অ্যানালিটিক্স ও রিপোর্ট' : 'Analytics & Reports',
+      icon: BarChart3,
     },
     {
       id: 'cms',
@@ -980,9 +1353,9 @@ export function AdminPortal({
     },
     {
       id: 'promo',
-      label: lang === 'bn' ? 'প্রমো ফানেল' : 'Promo Funnels',
+      label: lang === 'bn' ? 'প্রমো কোড ও ফানেল' : 'Promo Codes & Funnels',
       icon: Sparkles,
-      count: promoPages.length,
+      count: promoCodes.length + promoPages.length,
     },
     {
       id: 'payments',
@@ -991,53 +1364,83 @@ export function AdminPortal({
     },
     {
       id: 'tracking',
-      label: lang === 'bn' ? 'পিক্সেল ও ট্র্যাকিং' : 'Meta / GTM / TikTok',
+      label: lang === 'bn' ? 'পিক্সেল ও CAPI' : 'Meta CAPI & GTM',
       icon: Activity,
     },
     {
       id: 'ai',
       label: lang === 'bn' ? 'AI ও এজেন্ট স্টুডিও' : 'AI & Agents',
       icon: Bot,
-      count: pendingApprovalsCount > 0 ? pendingApprovalsCount : undefined,
     },
   ];
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6">
-      {/* Top Admin Studio Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-[#F4EFE6]/12">
+      <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-[#11110F]/12">
         <div className="space-y-1">
-          <div className="text-[11px] uppercase tracking-[0.2em] text-[#CE8B73] font-sans-ui">
-            Fuglu Collection · Independent Full-Site CMS & Operations
+          <div className="text-[11px] uppercase tracking-[0.2em] text-[#8F6E2C] font-sans-ui font-semibold">
+            FUGLU COLLECTION · Supabase CMS & Cloudflare Workers
           </div>
-          <h1 className="font-display text-2xl md:text-3xl font-semibold text-[#F4EFE6]">
+          <h1 className="font-display text-2xl md:text-3xl font-semibold text-[#11110F]">
             {lang === 'bn' ? 'অ্যাডমিন কন্ট্রোল সেন্টার' : 'Atelier Admin Studio'}{' '}
-            <span className="text-[#A9A297] font-normal text-lg md:text-xl">({adminName})</span>
+            <span className="text-[#5A5750] font-normal text-lg md:text-xl">({adminName})</span>
           </h1>
         </div>
-        <button
-          type="button"
-          onClick={handleLogoutClick}
-          className="atelier-btn-secondary px-4 py-2 text-xs flex items-center gap-2"
-        >
-          <LogOut className="w-3.5 h-3.5 text-[#CE8B73]" />
-          <span>{lang === 'bn' ? 'অ্যাডমিন লগআউট' : 'Sign Out Admin'}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          {cms && onPreviewCmsDraft && (
+            <button
+              type="button"
+              onClick={() => onPreviewCmsDraft(cms)}
+              className="atelier-btn-secondary px-3.5 py-2 text-xs flex items-center gap-1.5"
+            >
+              <Eye className="w-3.5 h-3.5 text-[#8F6E2C]" />
+              <span>{lang === 'bn' ? 'লাইভ ড্রাফট প্রিভিউ' : 'Live Draft Preview'}</span>
+            </button>
+          )}
+          {/* TODO: REMOVE BEFORE PRODUCTION — Quick reset for local mock test data */}
+          {isLocalMockModeEnabled() && isMockUserObject(authUser) && (
+            <button
+              type="button"
+              onClick={async () => {
+                resetMockStore();
+                await loadDashboard();
+                onStorefrontDataChanged();
+                showNotice(
+                  lang === 'bn'
+                    ? 'মক ডেটাবেজ প্রাথমিক অবস্থায় রিসেট করা হয়েছে।'
+                    : 'Mock database reset to initial seed state.'
+                );
+              }}
+              className="atelier-btn-secondary px-3.5 py-2 text-xs flex items-center gap-1.5 border-dashed border-[#8F6E2C]/60 text-[#8F6E2C]"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>{lang === 'bn' ? 'মক ডেটা রিসেট' : 'Reset Mock Data'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onAdminLogout}
+            className="atelier-btn-secondary px-4 py-2 text-xs flex items-center gap-2"
+          >
+            <LogOut className="w-3.5 h-3.5 text-[#8F6E2C]" />
+            <span>{lang === 'bn' ? 'অ্যাডমিন লগআউট' : 'Sign Out Admin'}</span>
+          </button>
+        </div>
       </div>
 
       {notice && (
-        <div className="p-3.5 rounded-lg bg-[#CE8B73]/15 border border-[#CE8B73]/40 text-sm text-[#F4EFE6]">
+        <div className="p-3.5 rounded-lg bg-[#C8A45D]/15 border border-[#8F6E2C]/40 text-sm text-[#11110F] font-medium">
           {notice}
         </div>
       )}
       {errorMsg && (
-        <div className="p-3.5 rounded-lg bg-red-950/60 border border-red-400/35 text-sm text-red-200">
+        <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-sm text-red-700">
           {errorMsg}
         </div>
       )}
 
-      {/* Mobile & Tablet Horizontal Scrollable Tabs */}
-      <div className="lg:hidden flex overflow-x-auto gap-2 pb-2 border-b border-[#F4EFE6]/10">
+      {/* Mobile Tabs */}
+      <div className="lg:hidden flex overflow-x-auto gap-2 pb-2 border-b border-[#11110F]/10 no-scrollbar">
         {tabs.map((tab) => {
           const Icon = tab.icon;
           const active = activeTab === tab.id;
@@ -1048,8 +1451,8 @@ export function AdminPortal({
               onClick={() => setActiveTab(tab.id)}
               className={`px-3.5 py-2.5 rounded-lg text-xs font-medium flex items-center gap-2 border whitespace-nowrap transition-colors shrink-0 ${
                 active
-                  ? 'bg-[#CE8B73] border-[#CE8B73] text-[#0B1211] font-semibold'
-                  : 'bg-[#121C1A] border-[#F4EFE6]/10 text-[#A9A297] hover:text-[#F4EFE6]'
+                  ? 'bg-[#11110F] border-[#11110F] text-[#C8A45D] font-semibold'
+                  : 'bg-[#FAF7F0] border-[#11110F]/12 text-[#5A5750] hover:text-[#11110F]'
               }`}
             >
               <Icon className="w-3.5 h-3.5" />
@@ -1057,7 +1460,7 @@ export function AdminPortal({
               {typeof tab.count === 'number' && (
                 <span
                   className={`font-mono-num text-[10px] ${
-                    active ? 'text-[#0B1211]/80' : 'text-[#CE8B73]'
+                    active ? 'text-[#F3EEE3]' : 'text-[#8F6E2C]'
                   }`}
                 >
                   {tab.count}
@@ -1068,13 +1471,9 @@ export function AdminPortal({
         })}
       </div>
 
-      {/* Desktop SaaS Layout: Sticky Sidebar + Main Workspace */}
       <div className="grid grid-cols-1 lg:grid-cols-[248px_1fr] gap-7 items-start">
         <aside className="hidden lg:block sticky top-24 space-y-4">
-          <nav
-            aria-label="Admin workspace navigation"
-            className="atelier-panel p-2.5 space-y-1"
-          >
+          <nav aria-label="Admin workspace navigation" className="atelier-panel p-2.5 space-y-1 atelier-card-shadow">
             {tabs.map((tab) => {
               const Icon = tab.icon;
               const active = activeTab === tab.id;
@@ -1085,20 +1484,22 @@ export function AdminPortal({
                   onClick={() => setActiveTab(tab.id)}
                   className={`w-full px-3.5 py-2.5 rounded-lg text-xs font-medium flex items-center justify-between gap-2 border transition-colors text-left ${
                     active
-                      ? 'bg-[#CE8B73]/15 border-[#CE8B73]/45 text-[#F4EFE6] font-semibold'
-                      : 'border-transparent text-[#A9A297] hover:text-[#F4EFE6] hover:bg-[#172422]/60'
+                      ? 'bg-[#11110F] border-[#11110F] text-[#F3EEE3] font-semibold'
+                      : 'border-transparent text-[#5A5750] hover:text-[#11110F] hover:bg-[#F3EEE3]'
                   }`}
                 >
                   <span className="flex items-center gap-2.5 min-w-0">
                     <Icon
-                      className={`w-4 h-4 shrink-0 ${
-                        active ? 'text-[#CE8B73]' : 'text-[#A9A297]'
-                      }`}
+                      className={`w-4 h-4 shrink-0 ${active ? 'text-[#C8A45D]' : 'text-[#5A5750]'}`}
                     />
                     <span className="truncate">{tab.label}</span>
                   </span>
                   {typeof tab.count === 'number' && (
-                    <span className="font-mono-num text-[11px] text-[#CE8B73] shrink-0">
+                    <span
+                      className={`font-mono-num text-[11px] shrink-0 ${
+                        active ? 'text-[#C8A45D]' : 'text-[#8F6E2C]'
+                      }`}
+                    >
                       {tab.count}
                     </span>
                   )}
@@ -1107,91 +1508,125 @@ export function AdminPortal({
             })}
           </nav>
 
-          {/* Compact Store Snapshot */}
           <div className="atelier-panel p-4 space-y-2.5 text-xs">
-            <div className="text-[10px] uppercase tracking-[0.18em] text-[#CE8B73] font-sans-ui">
-              Live Snapshot
+            <div className="text-[10px] uppercase tracking-[0.18em] text-[#8F6E2C] font-sans-ui font-semibold">
+              Live Storefront Snapshot
             </div>
-            <div className="flex justify-between text-[#A9A297]">
+            <div className="flex justify-between text-[#5A5750]">
               <span>Orders</span>
-              <span className="font-mono-num text-[#F4EFE6]">{orders.length}</span>
+              <span className="font-mono-num text-[#11110F] font-semibold">{totalOrdersCount}</span>
             </div>
-            <div className="flex justify-between text-[#A9A297]">
+            <div className="flex justify-between text-[#5A5750]">
               <span>Low Stock (&le;5)</span>
-              <span className="font-mono-num text-amber-300">{lowStockCount}</span>
+              <span className="font-mono-num text-amber-700 font-semibold">{lowStockCount}</span>
             </div>
-            <div className="flex justify-between text-[#A9A297]">
-              <span>Inquiries</span>
-              <span className="font-mono-num text-[#F4EFE6]">{contactInquiries.length}</span>
+            <div className="flex justify-between text-[#5A5750]">
+              <span>Open Tickets</span>
+              <span className="font-mono-num text-[#8F6E2C] font-semibold">{openTicketsCount}</span>
+            </div>
+            <div className="flex justify-between text-[#5A5750]">
+              <span>Promo Codes</span>
+              <span className="font-mono-num text-[#11110F] font-semibold">{promoCodes.length}</span>
             </div>
           </div>
         </aside>
 
         <div className="min-w-0 space-y-8">
           {loadingDash ? (
-            <div className="py-16 text-center text-sm text-[#A9A297] atelier-panel">
-              Loading Admin CMS...
+            <div className="py-16 text-center text-sm text-[#5A5750] atelier-panel">
+              Loading FUGLU Admin CMS...
             </div>
           ) : (
             <>
-              {/* TAB 1: ORDERS, REPORTS, CUSTOMERS & INQUIRIES */}
+              {/* TAB 1: ORDERS, CUSTOMERS & SUPPORT TICKETS */}
               {activeTab === 'orders' && (
                 <div className="space-y-8">
                   <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
                     <div className="atelier-panel p-5 space-y-1.5">
-                      <div className="text-[11px] uppercase tracking-wider text-[#A9A297]">
+                      <div className="text-[11px] uppercase tracking-wider text-[#5A5750]">
                         Total Sales
                       </div>
-                      <div className="font-mono-num text-2xl font-semibold text-[#CE8B73]">
+                      <div className="font-mono-num text-2xl font-semibold text-[#8F6E2C]">
                         {formatBDT(totalRevenue, lang)}
                       </div>
                     </div>
                     <div className="atelier-panel p-5 space-y-1.5">
-                      <div className="text-[11px] uppercase tracking-wider text-[#A9A297]">
+                      <div className="text-[11px] uppercase tracking-wider text-[#5A5750]">
                         Total Orders
                       </div>
-                      <div className="font-mono-num text-2xl font-semibold text-[#F4EFE6]">
-                        {orders.length}
+                      <div className="font-mono-num text-2xl font-semibold text-[#11110F]">
+                        {totalOrdersCount}
                       </div>
                     </div>
                     <div className="atelier-panel p-5 space-y-1.5">
-                      <div className="text-[11px] uppercase tracking-wider text-[#A9A297]">
+                      <div className="text-[11px] uppercase tracking-wider text-[#5A5750]">
                         Active Products / Low Stock
                       </div>
-                      <div className="font-mono-num text-2xl font-semibold text-[#F4EFE6]">
+                      <div className="font-mono-num text-2xl font-semibold text-[#11110F]">
                         {products.length}{' '}
-                        <span className="text-sm text-amber-300">({lowStockCount} low)</span>
+                        <span className="text-sm text-amber-700">({lowStockCount} low)</span>
                       </div>
                     </div>
                     <div className="atelier-panel p-5 space-y-1.5">
-                      <div className="text-[11px] uppercase tracking-wider text-[#A9A297]">
-                        Customers / Inquiries
+                      <div className="text-[11px] uppercase tracking-wider text-[#5A5750]">
+                        Customers / Support Tickets
                       </div>
-                      <div className="font-mono-num text-2xl font-semibold text-[#F4EFE6]">
-                        {customers.length} / {contactInquiries.length}
+                      <div className="font-mono-num text-2xl font-semibold text-[#11110F]">
+                        {totalCustomersCount} / {ticketsTotal}
                       </div>
                     </div>
                   </div>
 
-                  {/* Orders Header + CSV Export */}
                   <div className="space-y-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-3">
-                      <h2 className="font-display text-2xl font-semibold text-[#F4EFE6]">
-                        Order Fulfillment Queue
+                      <h2 className="font-display text-2xl font-semibold text-[#11110F]">
+                        Order Fulfillment Queue ({ordersTotal})
                       </h2>
-                      <button
-                        type="button"
-                        onClick={handleExportOrdersCsv}
-                        className="atelier-btn-secondary px-3.5 py-2 text-xs inline-flex items-center gap-2"
-                      >
-                        <Download className="w-3.5 h-3.5 text-[#CE8B73]" />
-                        <span>Export Orders CSV</span>
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          value={ordersSearch}
+                          onChange={(e) => setOrdersSearch(e.target.value)}
+                          placeholder="Order # / Name / Phone..."
+                          className="atelier-input text-xs py-1.5 px-3 w-48"
+                        />
+                        <select
+                          aria-label="Filter orders by status"
+                          value={ordersStatusFilter}
+                          onChange={(e) => {
+                            const nextStatus = e.target.value;
+                            setOrdersStatusFilter(nextStatus);
+                            void loadOrdersPage(1, nextStatus, ordersSearch);
+                          }}
+                          className="atelier-input text-xs py-1.5 px-2.5 w-auto"
+                        >
+                          <option value="all">All Statuses</option>
+                          <option value="pending">Pending</option>
+                          <option value="confirmed">Confirmed</option>
+                          <option value="shipped">Shipped</option>
+                          <option value="delivered">Delivered</option>
+                          <option value="cancelled">Cancelled</option>
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() => void loadOrdersPage(1, ordersStatusFilter, ordersSearch)}
+                          className="atelier-btn-secondary px-3 py-1.5 text-xs"
+                        >
+                          Search
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleExportOrdersCsv}
+                          className="atelier-btn-secondary px-3.5 py-2 text-xs inline-flex items-center gap-2"
+                        >
+                          <Download className="w-3.5 h-3.5 text-[#8F6E2C]" />
+                          <span>Export Page CSV</span>
+                        </button>
+                      </div>
                     </div>
 
                     <div className="atelier-panel overflow-x-auto">
                       <table className="w-full text-sm">
-                        <thead className="bg-[#0B1211] text-[11px] uppercase tracking-wider text-[#A9A297] border-b border-[#F4EFE6]/10">
+                        <thead className="bg-[#F3EEE3] text-[11px] uppercase tracking-wider text-[#5A5750] border-b border-[#11110F]/10">
                           <tr>
                             <th className="text-left px-4 py-3.5">Order #</th>
                             <th className="text-left px-4 py-3.5">Customer</th>
@@ -1201,20 +1636,25 @@ export function AdminPortal({
                             <th className="text-right px-4 py-3.5">Invoice</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-[#F4EFE6]/10">
+                        <tbody className="divide-y divide-[#11110F]/10">
                           {orders.map((ord) => (
-                            <tr key={ord.id} className="hover:bg-[#0B1211]/45 transition-colors">
-                              <td className="px-4 py-3.5 font-mono-num text-[#CE8B73] whitespace-nowrap">
-                                {ord.orderNumber}
+                            <tr key={ord.id} className="hover:bg-[#F3EEE3]/60 transition-colors">
+                              <td className="px-4 py-3.5 font-mono-num text-[#8F6E2C] font-semibold whitespace-nowrap">
+                                <div>{ord.orderNumber}</div>
+                                {ord.promoCode && (
+                                  <div className="text-[10px] text-emerald-700 font-normal">
+                                    Code: {ord.promoCode} (-{formatBDT(ord.discountBDT || 0, lang)})
+                                  </div>
+                                )}
                               </td>
                               <td className="px-4 py-3.5">
-                                <div className="text-[#F4EFE6] font-medium">{ord.customerName}</div>
-                                <div className="text-xs text-[#A9A297] font-mono-num">
+                                <div className="text-[#11110F] font-medium">{ord.customerName}</div>
+                                <div className="text-xs text-[#5A5750] font-mono-num">
                                   {ord.customerPhone} · {ord.city}
                                 </div>
                               </td>
                               <td className="px-4 py-3.5 text-xs space-y-1.5">
-                                <div className="uppercase text-[#F4EFE6] font-mono-num">
+                                <div className="uppercase text-[#11110F] font-mono-num">
                                   {ord.paymentMethod}
                                   {ord.paymentReference ? ` · ${ord.paymentReference}` : ''}
                                 </div>
@@ -1222,12 +1662,12 @@ export function AdminPortal({
                                   aria-label={`Payment verification for ${ord.orderNumber}`}
                                   value={ord.paymentVerificationStatus || 'pending_cod'}
                                   onChange={(e) =>
-                                    handleOrderUpdate(ord.id, {
+                                    void handleOrderUpdate(ord, {
                                       paymentVerificationStatus: e.target
                                         .value as PaymentVerificationStatus,
                                     })
                                   }
-                                  className="px-2.5 py-1 rounded bg-[#0B1211] border border-[#F4EFE6]/15 text-[11px] text-[#A9A297] focus:outline-none focus:border-[#CE8B73]"
+                                  className="atelier-input text-[11px] py-1 px-2.5 w-auto"
                                 >
                                   <option value="pending_cod">COD Upon Delivery</option>
                                   <option value="manual_unverified">Manual Unverified</option>
@@ -1237,7 +1677,7 @@ export function AdminPortal({
                                   <option value="verified">Verified Paid</option>
                                 </select>
                               </td>
-                              <td className="px-4 py-3.5 text-right font-mono-num font-medium text-[#F4EFE6] whitespace-nowrap">
+                              <td className="px-4 py-3.5 text-right font-mono-num font-semibold text-[#11110F] whitespace-nowrap">
                                 {formatBDT(ord.totalBDT, lang)}
                               </td>
                               <td className="px-4 py-3.5">
@@ -1245,11 +1685,11 @@ export function AdminPortal({
                                   aria-label={`Order status for ${ord.orderNumber}`}
                                   value={ord.status}
                                   onChange={(e) =>
-                                    handleOrderUpdate(ord.id, {
+                                    void handleOrderUpdate(ord, {
                                       status: e.target.value as OrderStatus,
                                     })
                                   }
-                                  className="px-2.5 py-1.5 rounded-md bg-[#0B1211] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6] focus:outline-none focus:border-[#CE8B73]"
+                                  className="atelier-input text-xs py-1.5 px-2.5 w-auto"
                                 >
                                   <option value="pending">Pending</option>
                                   <option value="confirmed">Confirmed</option>
@@ -1264,7 +1704,7 @@ export function AdminPortal({
                                   onClick={() => setInspectOrder(ord)}
                                   className="atelier-btn-secondary px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
                                 >
-                                  <Printer className="w-3.5 h-3.5 text-[#CE8B73]" />
+                                  <Printer className="w-3.5 h-3.5 text-[#8F6E2C]" />
                                   <span>Invoice</span>
                                 </button>
                               </td>
@@ -1273,12 +1713,38 @@ export function AdminPortal({
                         </tbody>
                       </table>
                     </div>
+
+                    {ordersTotal > 20 && (
+                      <div className="flex items-center justify-between text-xs text-[#5A5750] pt-1">
+                        <span className="font-mono-num">
+                          Page {ordersPage} of {Math.max(1, Math.ceil(ordersTotal / 20))} ({ordersTotal} orders)
+                        </span>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            disabled={ordersPage <= 1}
+                            onClick={() => void loadOrdersPage(ordersPage - 1)}
+                            className="atelier-btn-secondary px-3 py-1.5 text-xs disabled:opacity-40"
+                          >
+                            Previous
+                          </button>
+                          <button
+                            type="button"
+                            disabled={ordersPage * 20 >= ordersTotal}
+                            onClick={() => void loadOrdersPage(ordersPage + 1)}
+                            className="atelier-btn-secondary px-3 py-1.5 text-xs disabled:opacity-40"
+                          >
+                            Next
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   {inspectOrder && (
-                    <div className="bg-[#0B1211] border border-[#CE8B73]/35 rounded-xl p-6 space-y-4 atelier-card-shadow">
-                      <div className="flex items-center justify-between border-b border-[#F4EFE6]/10 pb-3">
-                        <h3 className="font-display text-xl text-[#F4EFE6]">
+                    <div className="atelier-panel border-[#C8A45D]/50 p-6 space-y-5 atelier-card-shadow">
+                      <div className="flex items-center justify-between border-b border-[#11110F]/10 pb-3">
+                        <h3 className="font-display text-xl text-[#11110F]">
                           Invoice · <span className="font-mono-num">{inspectOrder.orderNumber}</span>
                         </h3>
                         <div className="flex gap-2">
@@ -1298,48 +1764,81 @@ export function AdminPortal({
                           </button>
                         </div>
                       </div>
-                      <div className="text-xs text-[#A9A297]">
+                      <OrderStatusTimeline status={inspectOrder.status} lang={lang} surface="ivory" />
+                      <div className="text-xs text-[#5A5750]">
                         {inspectOrder.customerName} · {inspectOrder.customerPhone} ·{' '}
                         {inspectOrder.address}, {inspectOrder.city}
                       </div>
-                      <div className="divide-y divide-[#F4EFE6]/10 text-xs">
+                      <div className="divide-y divide-[#11110F]/10 text-xs">
                         {inspectOrder.items.map((it, i) => (
                           <div key={i} className="py-2.5 flex justify-between">
-                            <span className="text-[#F4EFE6]">
+                            <span className="text-[#11110F]">
                               {it.titleEn} ({it.variantLabel}) × {it.quantity}
                             </span>
-                            <span className="font-mono-num text-[#F4EFE6]">
+                            <span className="font-mono-num text-[#11110F]">
                               {formatBDT(it.unitPriceBDT * it.quantity, lang)}
                             </span>
                           </div>
                         ))}
                       </div>
-                      <div className="text-right font-mono-num text-sm font-semibold text-[#CE8B73] pt-2 border-t border-[#F4EFE6]/10">
-                        Total: {formatBDT(inspectOrder.totalBDT, lang)} (Delivery:{' '}
-                        {formatBDT(inspectOrder.deliveryFeeBDT, lang)})
+                      <div className="text-right font-mono-num text-sm font-semibold text-[#8F6E2C] pt-2 border-t border-[#11110F]/10 space-y-1">
+                        {Boolean(inspectOrder.discountBDT && inspectOrder.discountBDT > 0) && (
+                          <div className="text-xs text-emerald-700 font-normal">
+                            Promo Discount ({inspectOrder.promoCode}): -
+                            {formatBDT(inspectOrder.discountBDT || 0, lang)}
+                          </div>
+                        )}
+                        <div>
+                          Total: {formatBDT(inspectOrder.totalBDT, lang)} (Delivery:{' '}
+                          {formatBDT(inspectOrder.deliveryFeeBDT, lang)})
+                        </div>
                       </div>
                     </div>
                   )}
 
-                  {/* Customer Directory + Contact Inquiries */}
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                     <div className="atelier-panel p-6 space-y-4">
-                      <h3 className="font-display text-xl font-semibold text-[#F4EFE6]">
-                        Registered Customers ({customers.length})
-                      </h3>
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="font-display text-xl font-semibold text-[#11110F]">
+                          Customer Profiles ({customersTotal})
+                        </h3>
+                        {customersTotal > 20 && (
+                          <div className="flex items-center gap-1.5 text-xs">
+                            <button
+                              type="button"
+                              disabled={customersPage <= 1}
+                              onClick={() => void loadCustomersPage(customersPage - 1)}
+                              className="atelier-btn-secondary px-2.5 py-1 text-[11px] disabled:opacity-40"
+                            >
+                              Prev
+                            </button>
+                            <span className="font-mono-num text-[11px] text-[#5A5750]">
+                              {customersPage}/{Math.max(1, Math.ceil(customersTotal / 20))}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={customersPage * 20 >= customersTotal}
+                              onClick={() => void loadCustomersPage(customersPage + 1)}
+                              className="atelier-btn-secondary px-2.5 py-1 text-[11px] disabled:opacity-40"
+                            >
+                              Next
+                            </button>
+                          </div>
+                        )}
+                      </div>
                       {customers.length === 0 ? (
-                        <p className="text-xs text-[#A9A297]">
-                          No customer accounts registered yet.
+                        <p className="text-xs text-[#5A5750]">
+                          No signed-in customer profiles recorded yet.
                         </p>
                       ) : (
-                        <div className="divide-y divide-[#F4EFE6]/10 text-xs max-h-72 overflow-y-auto pr-1">
+                        <div className="divide-y divide-[#11110F]/10 text-xs max-h-72 overflow-y-auto pr-1">
                           {customers.map((c) => (
                             <div key={c.id} className="py-3 flex justify-between gap-3">
                               <div>
-                                <div className="text-[#F4EFE6] font-medium">{c.name}</div>
-                                <div className="text-[#A9A297]">{c.email}</div>
+                                <div className="text-[#11110F] font-medium">{c.name}</div>
+                                <div className="text-[#5A5750]">{c.email}</div>
                               </div>
-                              <div className="text-right font-mono-num text-[#A9A297]">
+                              <div className="text-right font-mono-num text-[#5A5750]">
                                 <div>{c.phone || '—'}</div>
                                 <div>{c.defaultCity || '—'}</div>
                               </div>
@@ -1350,41 +1849,71 @@ export function AdminPortal({
                     </div>
 
                     <div className="atelier-panel p-6 space-y-4">
-                      <h3 className="font-display text-xl font-semibold text-[#F4EFE6]">
-                        Customer Contact Inbox ({contactInquiries.length})
-                      </h3>
-                      {contactInquiries.length === 0 ? (
-                        <p className="text-xs text-[#A9A297]">
-                          Messages submitted on the Contact page appear here.
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="font-display text-xl font-semibold text-[#11110F]">
+                          Support Tickets & Inquiries ({ticketsTotal})
+                        </h3>
+                        {ticketsTotal > 20 && (
+                          <div className="flex items-center gap-1.5 text-xs">
+                            <button
+                              type="button"
+                              disabled={ticketsPage <= 1}
+                              onClick={() => void loadTicketsPage(ticketsPage - 1)}
+                              className="atelier-btn-secondary px-2.5 py-1 text-[11px] disabled:opacity-40"
+                            >
+                              Prev
+                            </button>
+                            <span className="font-mono-num text-[11px] text-[#5A5750]">
+                              {ticketsPage}/{Math.max(1, Math.ceil(ticketsTotal / 20))}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={ticketsPage * 20 >= ticketsTotal}
+                              onClick={() => void loadTicketsPage(ticketsPage + 1)}
+                              className="atelier-btn-secondary px-2.5 py-1 text-[11px] disabled:opacity-40"
+                            >
+                              Next
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                      {supportTickets.length === 0 ? (
+                        <p className="text-xs text-[#5A5750]">
+                          Messages from the Contact form and Agent B escalations appear here.
                         </p>
                       ) : (
-                        <div className="divide-y divide-[#F4EFE6]/10 text-xs max-h-72 overflow-y-auto pr-1">
-                          {contactInquiries.map((inq) => (
-                            <div key={inq.id} className="py-3 space-y-1.5">
+                        <div className="divide-y divide-[#11110F]/10 text-xs max-h-72 overflow-y-auto pr-1">
+                          {supportTickets.map((tkt) => (
+                            <div key={tkt.id} className="py-3 space-y-1.5">
                               <div className="flex items-center justify-between gap-2">
-                                <span className="text-[#F4EFE6] font-medium">
-                                  {inq.name}{' '}
-                                  <span className="text-[#CE8B73]">
-                                    ({inq.contact || 'No contact'})
+                                <span className="text-[#11110F] font-medium">
+                                  {tkt.customerName}{' '}
+                                  <span className="text-[#8F6E2C] font-mono-num">
+                                    ({tkt.source} · {tkt.customerContact || '—'})
                                   </span>
                                 </span>
                                 <select
-                                  aria-label={`Inquiry status for ${inq.name}`}
-                                  value={inq.status}
+                                  aria-label={`Ticket status for ${tkt.id}`}
+                                  value={tkt.status}
                                   onChange={(e) =>
-                                    handleInquiryStatus(
-                                      inq.id,
-                                      e.target.value as ContactInquiry['status']
+                                    void handleTicketStatus(
+                                      tkt.id,
+                                      e.target.value as SupportTicket['status']
                                     )
                                   }
-                                  className="px-2 py-1 rounded bg-[#0B1211] border border-[#F4EFE6]/15 text-[11px] text-[#F4EFE6] focus:outline-none focus:border-[#CE8B73]"
+                                  className="atelier-input text-[11px] py-1 px-2 w-auto"
                                 >
-                                  <option value="new">New</option>
-                                  <option value="reviewed">Reviewed</option>
+                                  <option value="open">Open</option>
+                                  <option value="in_progress">In Progress</option>
                                   <option value="resolved">Resolved</option>
                                 </select>
                               </div>
-                              <p className="text-[#A9A297] leading-relaxed">{inq.message}</p>
+                              <p className="text-[#5A5750] leading-relaxed">{tkt.question}</p>
+                              {tkt.agentReplySummary && (
+                                <p className="text-[11px] text-[#8F6E2C] italic">
+                                  Summary: {tkt.agentReplySummary}
+                                </p>
+                              )}
                             </div>
                           ))}
                         </div>
@@ -1394,554 +1923,904 @@ export function AdminPortal({
                 </div>
               )}
 
-              {/* TAB 2: FULL-SITE BRAND, LOGO, STORY, CONTACT, PAGES & FAQ CMS */}
+              {/* TAB 2: ANALYTICS & REPORTS */}
+              {activeTab === 'analytics' && (
+                <AdminAnalyticsSection
+                  lang={lang}
+                  orders={orders}
+                  customers={customers}
+                  products={products}
+                  trafficSummary={trafficSummary}
+                  orderAnalytics={orderAnalytics}
+                  loadingAnalytics={loadingAnalytics}
+                  onDateRangeChange={handleAnalyticsDateRangeChange}
+                />
+              )}
+
+              {/* TAB 3: SITE & LOGO CMS */}
               {activeTab === 'cms' && cms && (
-                <form onSubmit={handleSaveCms} className="space-y-8">
-                  <div className="atelier-panel p-6 space-y-5">
-                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#F4EFE6]/10 pb-4">
-                      <div>
-                        <div className="text-[11px] uppercase tracking-[0.18em] text-[#CE8B73] font-sans-ui">
-                          01 · Brand Identity
+                <div className="space-y-8">
+                  <form onSubmit={handleSaveCms} className="space-y-8">
+                    <div className="atelier-panel p-6 space-y-5">
+                      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#11110F]/10 pb-4">
+                        <div>
+                          <div className="text-[11px] uppercase tracking-[0.18em] text-[#8F6E2C] font-sans-ui font-semibold">
+                            01 · Brand Identity & Crest
+                          </div>
+                          <h2 className="font-display text-xl font-semibold text-[#11110F]">
+                            {lang === 'bn'
+                              ? 'ব্র্যান্ড আইডেন্টিটি, ট্যাগলাইন ও ক্রেস্ট লোগো'
+                              : 'Brand Identity, Tagline & Crest Logo'}
+                          </h2>
                         </div>
-                        <h2 className="font-display text-xl font-semibold text-[#F4EFE6]">
-                          {lang === 'bn'
-                            ? 'ব্র্যান্ড আইডেন্টিটি ও সার্কুলার লোগো'
-                            : 'Brand Identity & Circular Logo Area'}
-                        </h2>
+                        <BrandLogoMark
+                          logoImageUrl={cms.logoImageUrl}
+                          brandName={cms.brandNameEn}
+                          logoText={cms.logoText}
+                          size="lg"
+                          shape="crest"
+                        />
                       </div>
-                      <BrandLogoMark
-                        logoImageUrl={cms.logoImageUrl}
-                        brandName={cms.brandNameEn}
-                        logoText={cms.logoText}
-                        size="lg"
-                      />
-                    </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          Brand Name (BN)
-                        </label>
-                        <input
-                          value={cms.brandNameBn}
-                          onChange={(e) => setCms({ ...cms, brandNameBn: e.target.value })}
-                          className="atelier-input"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          Brand Name (EN)
-                        </label>
-                        <input
-                          value={cms.brandNameEn}
-                          onChange={(e) => setCms({ ...cms, brandNameEn: e.target.value })}
-                          className="atelier-input"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          Circular Monogram Fallback
-                        </label>
-                        <input
-                          value={cms.logoText}
-                          onChange={(e) => setCms({ ...cms, logoText: e.target.value })}
-                          className="atelier-input"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          Logo Image / SVG URL (Circular Header Slot)
-                        </label>
-                        <input
-                          value={cms.logoImageUrl}
-                          onChange={(e) => setCms({ ...cms, logoImageUrl: e.target.value })}
-                          placeholder="/uploads/brand-logo.svg"
-                          className="atelier-input font-mono-num text-xs"
-                        />
-                      </div>
-                      <div className="flex flex-wrap gap-3">
-                        <label className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-[#CE8B73]/50 text-xs text-[#F4EFE6] cursor-pointer hover:bg-[#CE8B73]/10 transition-colors">
-                          <Upload className="w-4 h-4 text-[#CE8B73]" />
-                          <span>Upload Logo (PNG / SVG / WebP)</span>
-                          <input
-                            type="file"
-                            accept="image/*,.svg"
-                            className="hidden"
-                            onChange={(e: ChangeEvent<HTMLInputElement>) => {
-                              const f = e.target.files?.[0];
-                              if (f)
-                                uploadImageFile(f, (url) => setCms({ ...cms, logoImageUrl: url }));
-                            }}
-                          />
-                        </label>
-                        {cms.logoImageUrl && (
-                          <button
-                            type="button"
-                            onClick={() => setCms({ ...cms, logoImageUrl: '' })}
-                            className="atelier-btn-secondary px-3.5 py-2 text-xs"
-                          >
-                            Clear
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Hero, Story & Delivery */}
-                  <div className="atelier-panel p-6 space-y-5">
-                    <div className="border-b border-[#F4EFE6]/10 pb-3">
-                      <div className="text-[11px] uppercase tracking-[0.18em] text-[#CE8B73] font-sans-ui">
-                        02 · Storefront Hero & Shipping
-                      </div>
-                      <h2 className="font-display text-xl font-semibold text-[#F4EFE6]">
-                        Hero, Story & Delivery Rules
-                      </h2>
-                    </div>
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          Announcement (BN)
-                        </label>
-                        <input
-                          value={cms.announcementBn}
-                          onChange={(e) => setCms({ ...cms, announcementBn: e.target.value })}
-                          className="atelier-input text-xs py-2"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          Announcement (EN)
-                        </label>
-                        <input
-                          value={cms.announcementEn}
-                          onChange={(e) => setCms({ ...cms, announcementEn: e.target.value })}
-                          className="atelier-input text-xs py-2"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          Hero Headline (BN)
-                        </label>
-                        <input
-                          value={cms.heroTitleBn}
-                          onChange={(e) => setCms({ ...cms, heroTitleBn: e.target.value })}
-                          className="atelier-input text-xs py-2"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          Hero Headline (EN)
-                        </label>
-                        <input
-                          value={cms.heroTitleEn}
-                          onChange={(e) => setCms({ ...cms, heroTitleEn: e.target.value })}
-                          className="atelier-input text-xs py-2"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          Hero Subtitle (BN)
-                        </label>
-                        <textarea
-                          rows={2}
-                          value={cms.heroSubtitleBn}
-                          onChange={(e) => setCms({ ...cms, heroSubtitleBn: e.target.value })}
-                          className="atelier-input text-xs py-2"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          Hero Subtitle (EN)
-                        </label>
-                        <textarea
-                          rows={2}
-                          value={cms.heroSubtitleEn}
-                          onChange={(e) => setCms({ ...cms, heroSubtitleEn: e.target.value })}
-                          className="atelier-input text-xs py-2"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          Hero CTA (BN / EN)
-                        </label>
-                        <div className="grid grid-cols-2 gap-2">
-                          <input
-                            value={cms.heroCtaBn}
-                            onChange={(e) => setCms({ ...cms, heroCtaBn: e.target.value })}
-                            className="atelier-input text-xs py-2"
-                          />
-                          <input
-                            value={cms.heroCtaEn}
-                            onChange={(e) => setCms({ ...cms, heroCtaEn: e.target.value })}
-                            className="atelier-input text-xs py-2"
-                          />
-                        </div>
-                      </div>
-                      <div className="flex gap-2 items-end">
-                        <div className="flex-1">
-                          <label className="block text-xs text-[#A9A297] mb-1.5">
-                            Hero Image URL
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Brand Name (Always English: FUGLU COLLECTION)
                           </label>
                           <input
-                            value={cms.heroImageUrl}
-                            onChange={(e) => setCms({ ...cms, heroImageUrl: e.target.value })}
+                            value={cms.brandNameEn}
+                            onChange={(e) =>
+                              setCms({
+                                ...cms,
+                                brandNameEn: e.target.value,
+                                brandNameBn: e.target.value,
+                              })
+                            }
+                            className="atelier-input"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Tagline (EN / BN)
+                          </label>
+                          <input
+                            value={cms.taglineEn}
+                            onChange={(e) =>
+                              setCms({
+                                ...cms,
+                                taglineEn: e.target.value,
+                                taglineBn: e.target.value,
+                              })
+                            }
+                            className="atelier-input"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Crest Monogram Fallback
+                          </label>
+                          <input
+                            value={cms.logoText}
+                            onChange={(e) => setCms({ ...cms, logoText: e.target.value })}
+                            className="atelier-input"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Logo Image / SVG URL (Supabase Storage or Asset)
+                          </label>
+                          <input
+                            value={cms.logoImageUrl}
+                            onChange={(e) => setCms({ ...cms, logoImageUrl: e.target.value })}
+                            placeholder="/src/assets/images/fuglu_crest_logo_1796668435486.jpg"
+                            className="atelier-input font-mono-num text-xs"
+                          />
+                        </div>
+                        <div className="flex flex-wrap gap-3">
+                          <label className="atelier-btn-secondary inline-flex items-center gap-2 px-4 py-2.5 text-xs cursor-pointer">
+                            <Upload className="w-4 h-4 text-[#8F6E2C]" />
+                            <span>Upload Logo to Storage</span>
+                            <input
+                              type="file"
+                              accept="image/*,.svg"
+                              className="hidden"
+                              onChange={(e: ChangeEvent<HTMLInputElement>) => {
+                                const f = e.target.files?.[0];
+                                if (f)
+                                  void uploadImageFile(f, 'site', (url) =>
+                                    setCms({ ...cms, logoImageUrl: url })
+                                  );
+                              }}
+                            />
+                          </label>
+                          {cms.logoImageUrl && (
+                            <button
+                              type="button"
+                              onClick={() => setCms({ ...cms, logoImageUrl: '' })}
+                              className="atelier-btn-secondary px-3.5 py-2 text-xs"
+                            >
+                              Clear
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Hero, Featured Section Copy & Shipping */}
+                    <div className="atelier-panel p-6 space-y-5">
+                      <div className="border-b border-[#11110F]/10 pb-3">
+                        <div className="text-[11px] uppercase tracking-[0.18em] text-[#8F6E2C] font-sans-ui font-semibold">
+                          02 · Storefront Hero, Sections & Delivery
+                        </div>
+                        <h2 className="font-display text-xl font-semibold text-[#11110F]">
+                          Hero, Headings, Story & Delivery Rules
+                        </h2>
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Announcement (BN)
+                          </label>
+                          <input
+                            value={cms.announcementBn}
+                            onChange={(e) => setCms({ ...cms, announcementBn: e.target.value })}
+                            className="atelier-input text-xs py-2"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Announcement (EN)
+                          </label>
+                          <input
+                            value={cms.announcementEn}
+                            onChange={(e) => setCms({ ...cms, announcementEn: e.target.value })}
+                            className="atelier-input text-xs py-2"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Hero Headline (BN)
+                          </label>
+                          <input
+                            value={cms.heroTitleBn}
+                            onChange={(e) => setCms({ ...cms, heroTitleBn: e.target.value })}
+                            className="atelier-input text-xs py-2"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Hero Headline (EN)
+                          </label>
+                          <input
+                            value={cms.heroTitleEn}
+                            onChange={(e) => setCms({ ...cms, heroTitleEn: e.target.value })}
+                            className="atelier-input text-xs py-2"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Hero Subtitle (BN)
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={cms.heroSubtitleBn}
+                            onChange={(e) => setCms({ ...cms, heroSubtitleBn: e.target.value })}
+                            className="atelier-input text-xs py-2"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Hero Subtitle (EN)
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={cms.heroSubtitleEn}
+                            onChange={(e) => setCms({ ...cms, heroSubtitleEn: e.target.value })}
+                            className="atelier-input text-xs py-2"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Primary CTA (BN / EN)
+                          </label>
+                          <div className="grid grid-cols-2 gap-2">
+                            <input
+                              value={cms.heroCtaBn}
+                              onChange={(e) => setCms({ ...cms, heroCtaBn: e.target.value })}
+                              className="atelier-input text-xs py-2"
+                            />
+                            <input
+                              value={cms.heroCtaEn}
+                              onChange={(e) => setCms({ ...cms, heroCtaEn: e.target.value })}
+                              className="atelier-input text-xs py-2"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Secondary CTA (BN / EN)
+                          </label>
+                          <div className="grid grid-cols-2 gap-2">
+                            <input
+                              value={cms.heroSecondaryCtaBn}
+                              onChange={(e) =>
+                                setCms({ ...cms, heroSecondaryCtaBn: e.target.value })
+                              }
+                              className="atelier-input text-xs py-2"
+                            />
+                            <input
+                              value={cms.heroSecondaryCtaEn}
+                              onChange={(e) =>
+                                setCms({ ...cms, heroSecondaryCtaEn: e.target.value })
+                              }
+                              className="atelier-input text-xs py-2"
+                            />
+                          </div>
+                        </div>
+                        <div className="md:col-span-2 flex gap-2 items-end">
+                          <div className="flex-1">
+                            <label className="block text-xs text-[#5A5750] mb-1.5">
+                              Hero Image URL
+                            </label>
+                            <input
+                              value={cms.heroImageUrl}
+                              onChange={(e) => setCms({ ...cms, heroImageUrl: e.target.value })}
+                              className="atelier-input text-xs py-2 font-mono-num"
+                            />
+                          </div>
+                          <label className="atelier-btn-secondary inline-flex items-center gap-1.5 px-3.5 py-2 text-xs cursor-pointer">
+                            <Upload className="w-3.5 h-3.5 text-[#8F6E2C]" />
+                            <span>Upload</span>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              className="hidden"
+                              onChange={(e: ChangeEvent<HTMLInputElement>) => {
+                                const f = e.target.files?.[0];
+                                if (f)
+                                  void uploadImageFile(f, 'site', (url) =>
+                                    setCms({ ...cms, heroImageUrl: url })
+                                  );
+                              }}
+                            />
+                          </label>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-[#11110F]/10">
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Featured Categories Heading (BN / EN)
+                          </label>
+                          <div className="grid grid-cols-2 gap-2">
+                            <input
+                              value={cms.featuredCategoriesTitleBn}
+                              onChange={(e) =>
+                                setCms({ ...cms, featuredCategoriesTitleBn: e.target.value })
+                              }
+                              className="atelier-input text-xs py-2"
+                            />
+                            <input
+                              value={cms.featuredCategoriesTitleEn}
+                              onChange={(e) =>
+                                setCms({ ...cms, featuredCategoriesTitleEn: e.target.value })
+                              }
+                              className="atelier-input text-xs py-2"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Featured Categories Subtitle (BN / EN)
+                          </label>
+                          <div className="grid grid-cols-2 gap-2">
+                            <input
+                              value={cms.featuredCategoriesSubtitleBn}
+                              onChange={(e) =>
+                                setCms({ ...cms, featuredCategoriesSubtitleBn: e.target.value })
+                              }
+                              className="atelier-input text-xs py-2"
+                            />
+                            <input
+                              value={cms.featuredCategoriesSubtitleEn}
+                              onChange={(e) =>
+                                setCms({ ...cms, featuredCategoriesSubtitleEn: e.target.value })
+                              }
+                              className="atelier-input text-xs py-2"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Featured Products Heading (BN / EN)
+                          </label>
+                          <div className="grid grid-cols-2 gap-2">
+                            <input
+                              value={cms.featuredProductsTitleBn}
+                              onChange={(e) =>
+                                setCms({ ...cms, featuredProductsTitleBn: e.target.value })
+                              }
+                              className="atelier-input text-xs py-2"
+                            />
+                            <input
+                              value={cms.featuredProductsTitleEn}
+                              onChange={(e) =>
+                                setCms({ ...cms, featuredProductsTitleEn: e.target.value })
+                              }
+                              className="atelier-input text-xs py-2"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Featured Products Subtitle (BN / EN)
+                          </label>
+                          <div className="grid grid-cols-2 gap-2">
+                            <input
+                              value={cms.featuredProductsSubtitleBn}
+                              onChange={(e) =>
+                                setCms({ ...cms, featuredProductsSubtitleBn: e.target.value })
+                              }
+                              className="atelier-input text-xs py-2"
+                            />
+                            <input
+                              value={cms.featuredProductsSubtitleEn}
+                              onChange={(e) =>
+                                setCms({ ...cms, featuredProductsSubtitleEn: e.target.value })
+                              }
+                              className="atelier-input text-xs py-2"
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-[#11110F]/10">
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Brand Story Eyebrow (BN / EN)
+                          </label>
+                          <div className="grid grid-cols-2 gap-2">
+                            <input
+                              value={cms.storyEyebrowBn}
+                              onChange={(e) => setCms({ ...cms, storyEyebrowBn: e.target.value })}
+                              className="atelier-input text-xs py-2"
+                            />
+                            <input
+                              value={cms.storyEyebrowEn}
+                              onChange={(e) => setCms({ ...cms, storyEyebrowEn: e.target.value })}
+                              className="atelier-input text-xs py-2"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Brand Story Title (BN / EN)
+                          </label>
+                          <div className="grid grid-cols-2 gap-2">
+                            <input
+                              value={cms.storyTitleBn}
+                              onChange={(e) => setCms({ ...cms, storyTitleBn: e.target.value })}
+                              className="atelier-input text-xs py-2"
+                            />
+                            <input
+                              value={cms.storyTitleEn}
+                              onChange={(e) => setCms({ ...cms, storyTitleEn: e.target.value })}
+                              className="atelier-input text-xs py-2"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Brand Story Body (BN)
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={cms.storyBodyBn}
+                            onChange={(e) => setCms({ ...cms, storyBodyBn: e.target.value })}
+                            className="atelier-input text-xs py-2"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Brand Story Body (EN)
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={cms.storyBodyEn}
+                            onChange={(e) => setCms({ ...cms, storyBodyEn: e.target.value })}
+                            className="atelier-input text-xs py-2"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Footer Tagline (BN)
+                          </label>
+                          <input
+                            value={cms.footerTaglineBn}
+                            onChange={(e) => setCms({ ...cms, footerTaglineBn: e.target.value })}
+                            className="atelier-input text-xs py-2"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Footer Tagline (EN)
+                          </label>
+                          <input
+                            value={cms.footerTaglineEn}
+                            onChange={(e) => setCms({ ...cms, footerTaglineEn: e.target.value })}
+                            className="atelier-input text-xs py-2"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-3 border-t border-[#11110F]/10">
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Dhaka Delivery (BDT)
+                          </label>
+                          <input
+                            type="number"
+                            value={cms.dhakaDeliveryFee}
+                            onChange={(e) =>
+                              setCms({ ...cms, dhakaDeliveryFee: Number(e.target.value) })
+                            }
                             className="atelier-input text-xs py-2 font-mono-num"
                           />
                         </div>
-                        <label className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#CE8B73]/50 text-xs text-[#F4EFE6] cursor-pointer hover:bg-[#CE8B73]/10">
-                          <Upload className="w-3.5 h-3.5 text-[#CE8B73]" />
-                          <span>Upload</span>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Outside Dhaka (BDT)
+                          </label>
                           <input
-                            type="file"
-                            accept="image/*"
-                            className="hidden"
-                            onChange={(e: ChangeEvent<HTMLInputElement>) => {
-                              const f = e.target.files?.[0];
-                              if (f)
-                                uploadImageFile(f, (url) => setCms({ ...cms, heroImageUrl: url }));
-                            }}
+                            type="number"
+                            value={cms.outsideDhakaDeliveryFee}
+                            onChange={(e) =>
+                              setCms({ ...cms, outsideDhakaDeliveryFee: Number(e.target.value) })
+                            }
+                            className="atelier-input text-xs py-2 font-mono-num"
                           />
-                        </label>
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Free Shipping Threshold (BDT)
+                          </label>
+                          <input
+                            type="number"
+                            value={cms.freeShippingThreshold}
+                            onChange={(e) =>
+                              setCms({ ...cms, freeShippingThreshold: Number(e.target.value) })
+                            }
+                            className="atelier-input text-xs py-2 font-mono-num"
+                          />
+                        </div>
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-[#F4EFE6]/10">
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          Brand Story (BN)
-                        </label>
-                        <textarea
-                          rows={2}
-                          value={cms.storyBodyBn}
-                          onChange={(e) => setCms({ ...cms, storyBodyBn: e.target.value })}
-                          className="atelier-input text-xs py-2"
-                        />
+                    {/* Social, Contact, Policy Pages & FAQ */}
+                    <div className="atelier-panel p-6 space-y-5">
+                      <div className="border-b border-[#11110F]/10 pb-3">
+                        <div className="text-[11px] uppercase tracking-[0.18em] text-[#8F6E2C] font-sans-ui font-semibold">
+                          03 · Contact, Policies, Social & FAQ
+                        </div>
+                        <h2 className="font-display text-xl font-semibold text-[#11110F]">
+                          Contact Details, Shipping & Return Policies, Social Links & FAQ
+                        </h2>
                       </div>
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          Brand Story (EN)
-                        </label>
-                        <textarea
-                          rows={2}
-                          value={cms.storyBodyEn}
-                          onChange={(e) => setCms({ ...cms, storyBodyEn: e.target.value })}
-                          className="atelier-input text-xs py-2"
-                        />
+                      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Facebook Page URL
+                          </label>
+                          <input
+                            value={cms.socialLinks.facebookUrl}
+                            onChange={(e) =>
+                              setCms({
+                                ...cms,
+                                socialLinks: { ...cms.socialLinks, facebookUrl: e.target.value },
+                              })
+                            }
+                            className="atelier-input text-xs py-2"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Instagram URL
+                          </label>
+                          <input
+                            value={cms.socialLinks.instagramUrl}
+                            onChange={(e) =>
+                              setCms({
+                                ...cms,
+                                socialLinks: { ...cms.socialLinks, instagramUrl: e.target.value },
+                              })
+                            }
+                            className="atelier-input text-xs py-2"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            WhatsApp Number
+                          </label>
+                          <input
+                            value={cms.socialLinks.whatsappNumber}
+                            onChange={(e) =>
+                              setCms({
+                                ...cms,
+                                socialLinks: { ...cms.socialLinks, whatsappNumber: e.target.value },
+                              })
+                            }
+                            placeholder="e.g. 8801XXXXXXXXX"
+                            className="atelier-input text-xs py-2 font-mono-num"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Messenger Username
+                          </label>
+                          <input
+                            value={cms.socialLinks.messengerUsername}
+                            onChange={(e) =>
+                              setCms({
+                                ...cms,
+                                socialLinks: {
+                                  ...cms.socialLinks,
+                                  messengerUsername: e.target.value,
+                                },
+                              })
+                            }
+                            className="atelier-input text-xs py-2"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Support Phone
+                          </label>
+                          <input
+                            value={cms.pages.contactPhone}
+                            onChange={(e) =>
+                              setCms({
+                                ...cms,
+                                pages: { ...cms.pages, contactPhone: e.target.value },
+                              })
+                            }
+                            className="atelier-input text-xs py-2 font-mono-num"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Support Email
+                          </label>
+                          <input
+                            value={cms.pages.contactEmail}
+                            onChange={(e) =>
+                              setCms({
+                                ...cms,
+                                pages: { ...cms.pages, contactEmail: e.target.value },
+                              })
+                            }
+                            className="atelier-input text-xs py-2"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">Address (BN)</label>
+                          <input
+                            value={cms.pages.contactAddressBn}
+                            onChange={(e) =>
+                              setCms({
+                                ...cms,
+                                pages: { ...cms.pages, contactAddressBn: e.target.value },
+                              })
+                            }
+                            className="atelier-input text-xs py-2"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">Address (EN)</label>
+                          <input
+                            value={cms.pages.contactAddressEn}
+                            onChange={(e) =>
+                              setCms({
+                                ...cms,
+                                pages: { ...cms.pages, contactAddressEn: e.target.value },
+                              })
+                            }
+                            className="atelier-input text-xs py-2"
+                          />
+                        </div>
                       </div>
-                    </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-3 border-t border-[#F4EFE6]/10">
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          Dhaka Delivery (BDT)
-                        </label>
-                        <input
-                          type="number"
-                          value={cms.dhakaDeliveryFee}
-                          onChange={(e) =>
-                            setCms({ ...cms, dhakaDeliveryFee: Number(e.target.value) })
-                          }
-                          className="atelier-input text-xs py-2 font-mono-num"
-                        />
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-[#11110F]/10">
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Shipping Policy Copy (BN)
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={cms.pages.shippingPolicyBn}
+                            onChange={(e) =>
+                              setCms({
+                                ...cms,
+                                pages: { ...cms.pages, shippingPolicyBn: e.target.value },
+                              })
+                            }
+                            className="atelier-input text-xs py-2"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Shipping Policy Copy (EN)
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={cms.pages.shippingPolicyEn}
+                            onChange={(e) =>
+                              setCms({
+                                ...cms,
+                                pages: { ...cms.pages, shippingPolicyEn: e.target.value },
+                              })
+                            }
+                            className="atelier-input text-xs py-2"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Returns & Exchange Policy (BN)
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={cms.pages.returnsPolicyBn}
+                            onChange={(e) =>
+                              setCms({
+                                ...cms,
+                                pages: { ...cms.pages, returnsPolicyBn: e.target.value },
+                              })
+                            }
+                            className="atelier-input text-xs py-2"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Returns & Exchange Policy (EN)
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={cms.pages.returnsPolicyEn}
+                            onChange={(e) =>
+                              setCms({
+                                ...cms,
+                                pages: { ...cms.pages, returnsPolicyEn: e.target.value },
+                              })
+                            }
+                            className="atelier-input text-xs py-2"
+                          />
+                        </div>
                       </div>
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          Outside Dhaka (BDT)
-                        </label>
-                        <input
-                          type="number"
-                          value={cms.outsideDhakaDeliveryFee}
-                          onChange={(e) =>
-                            setCms({ ...cms, outsideDhakaDeliveryFee: Number(e.target.value) })
-                          }
-                          className="atelier-input text-xs py-2 font-mono-num"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          Free Shipping Threshold (BDT)
-                        </label>
-                        <input
-                          type="number"
-                          value={cms.freeShippingThreshold}
-                          onChange={(e) =>
-                            setCms({ ...cms, freeShippingThreshold: Number(e.target.value) })
-                          }
-                          className="atelier-input text-xs py-2 font-mono-num"
-                        />
-                      </div>
-                    </div>
-                  </div>
 
-                  {/* Social, Contact, Static Pages & FAQ CRUD */}
-                  <div className="atelier-panel p-6 space-y-5">
-                    <div className="border-b border-[#F4EFE6]/10 pb-3">
-                      <div className="text-[11px] uppercase tracking-[0.18em] text-[#CE8B73] font-sans-ui">
-                        03 · Contact, Social & FAQ
-                      </div>
-                      <h2 className="font-display text-xl font-semibold text-[#F4EFE6]">
-                        Contact Details, Social Links & Static Pages
-                      </h2>
-                    </div>
-                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          Facebook Page URL
-                        </label>
-                        <input
-                          value={cms.socialLinks.facebookUrl}
-                          onChange={(e) =>
-                            setCms({
-                              ...cms,
-                              socialLinks: { ...cms.socialLinks, facebookUrl: e.target.value },
-                            })
-                          }
-                          className="atelier-input text-xs py-2"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          Instagram URL
-                        </label>
-                        <input
-                          value={cms.socialLinks.instagramUrl}
-                          onChange={(e) =>
-                            setCms({
-                              ...cms,
-                              socialLinks: { ...cms.socialLinks, instagramUrl: e.target.value },
-                            })
-                          }
-                          className="atelier-input text-xs py-2"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          WhatsApp Number
-                        </label>
-                        <input
-                          value={cms.socialLinks.whatsappNumber}
-                          onChange={(e) =>
-                            setCms({
-                              ...cms,
-                              socialLinks: { ...cms.socialLinks, whatsappNumber: e.target.value },
-                            })
-                          }
-                          placeholder="e.g. 8801XXXXXXXXX"
-                          className="atelier-input text-xs py-2 font-mono-num"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          Messenger Username
-                        </label>
-                        <input
-                          value={cms.socialLinks.messengerUsername}
-                          onChange={(e) =>
-                            setCms({
-                              ...cms,
-                              socialLinks: {
-                                ...cms.socialLinks,
-                                messengerUsername: e.target.value,
-                              },
-                            })
-                          }
-                          className="atelier-input text-xs py-2"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          Support Phone
-                        </label>
-                        <input
-                          value={cms.pages.contactPhone}
-                          onChange={(e) =>
-                            setCms({
-                              ...cms,
-                              pages: { ...cms.pages, contactPhone: e.target.value },
-                            })
-                          }
-                          className="atelier-input text-xs py-2 font-mono-num"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          Support Email
-                        </label>
-                        <input
-                          value={cms.pages.contactEmail}
-                          onChange={(e) =>
-                            setCms({
-                              ...cms,
-                              pages: { ...cms.pages, contactEmail: e.target.value },
-                            })
-                          }
-                          className="atelier-input text-xs py-2"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">Address (BN)</label>
-                        <input
-                          value={cms.pages.contactAddressBn}
-                          onChange={(e) =>
-                            setCms({
-                              ...cms,
-                              pages: { ...cms.pages, contactAddressBn: e.target.value },
-                            })
-                          }
-                          className="atelier-input text-xs py-2"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">Address (EN)</label>
-                        <input
-                          value={cms.pages.contactAddressEn}
-                          onChange={(e) =>
-                            setCms({
-                              ...cms,
-                              pages: { ...cms.pages, contactAddressEn: e.target.value },
-                            })
-                          }
-                          className="atelier-input text-xs py-2"
-                        />
-                      </div>
-                    </div>
-
-                    {/* FAQ Manager */}
-                    <div className="pt-4 border-t border-[#F4EFE6]/10 space-y-3">
-                      <div className="flex items-center justify-between">
-                        <h3 className="text-sm font-semibold text-[#CE8B73]">
-                          FAQ Items ({cms.pages.faqItems.length})
-                        </h3>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const nextFaq: FAQItem = {
-                              id: `faq-${Date.now()}`,
-                              questionBn: 'নতুন প্রশ্ন',
-                              questionEn: 'New Question',
-                              answerBn: 'উত্তর লিখুন',
-                              answerEn: 'Write answer here',
-                            };
-                            setCms({
-                              ...cms,
-                              pages: { ...cms.pages, faqItems: [...cms.pages.faqItems, nextFaq] },
-                            });
-                          }}
-                          className="px-3 py-1.5 rounded-lg border border-[#CE8B73]/50 text-xs text-[#CE8B73] hover:bg-[#CE8B73]/10 inline-flex items-center gap-1 transition-colors"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                          <span>Add FAQ</span>
-                        </button>
-                      </div>
-                      <div className="space-y-3">
-                        {cms.pages.faqItems.map((faq, idx) => (
-                          <div
-                            key={faq.id}
-                            className="p-3.5 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/10 space-y-2.5"
+                      <div className="pt-4 border-t border-[#11110F]/10 space-y-3">
+                        <div className="flex items-center justify-between">
+                          <h3 className="text-sm font-semibold text-[#8F6E2C]">
+                            FAQ Items ({cms.pages.faqItems.length})
+                          </h3>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextFaq: FAQItem = {
+                                id: `faq-${Date.now()}`,
+                                questionBn: 'নতুন প্রশ্ন',
+                                questionEn: 'New Question',
+                                answerBn: 'উত্তর লিখুন',
+                                answerEn: 'Write answer here',
+                              };
+                              setCms({
+                                ...cms,
+                                pages: { ...cms.pages, faqItems: [...cms.pages.faqItems, nextFaq] },
+                              });
+                            }}
+                            className="atelier-btn-secondary px-3 py-1.5 text-xs inline-flex items-center gap-1"
                           >
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                              <input
-                                value={faq.questionBn}
-                                placeholder="Question (BN)"
-                                onChange={(e) => {
-                                  const next = [...cms.pages.faqItems];
-                                  next[idx] = { ...faq, questionBn: e.target.value };
-                                  setCms({ ...cms, pages: { ...cms.pages, faqItems: next } });
-                                }}
-                                className="px-2.5 py-2 rounded bg-[#121C1A] border border-[#F4EFE6]/10 text-xs text-[#F4EFE6] focus:outline-none focus:border-[#CE8B73]"
-                              />
-                              <input
-                                value={faq.questionEn}
-                                placeholder="Question (EN)"
-                                onChange={(e) => {
-                                  const next = [...cms.pages.faqItems];
-                                  next[idx] = { ...faq, questionEn: e.target.value };
-                                  setCms({ ...cms, pages: { ...cms.pages, faqItems: next } });
-                                }}
-                                className="px-2.5 py-2 rounded bg-[#121C1A] border border-[#F4EFE6]/10 text-xs text-[#F4EFE6] focus:outline-none focus:border-[#CE8B73]"
-                              />
-                            </div>
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                              <input
-                                value={faq.answerBn}
-                                placeholder="Answer (BN)"
-                                onChange={(e) => {
-                                  const next = [...cms.pages.faqItems];
-                                  next[idx] = { ...faq, answerBn: e.target.value };
-                                  setCms({ ...cms, pages: { ...cms.pages, faqItems: next } });
-                                }}
-                                className="px-2.5 py-2 rounded bg-[#121C1A] border border-[#F4EFE6]/10 text-xs text-[#A9A297] focus:outline-none focus:border-[#CE8B73]"
-                              />
-                              <div className="flex gap-2">
+                            <Plus className="w-3.5 h-3.5 text-[#8F6E2C]" />
+                            <span>Add FAQ</span>
+                          </button>
+                        </div>
+                        <div className="space-y-3">
+                          {cms.pages.faqItems.map((faq, idx) => (
+                            <div
+                              key={faq.id}
+                              className="p-3.5 rounded-lg bg-[#F3EEE3] border border-[#11110F]/10 space-y-2.5"
+                            >
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
                                 <input
-                                  value={faq.answerEn}
-                                  placeholder="Answer (EN)"
+                                  value={faq.questionBn}
+                                  placeholder="Question (BN)"
                                   onChange={(e) => {
                                     const next = [...cms.pages.faqItems];
-                                    next[idx] = { ...faq, answerEn: e.target.value };
+                                    next[idx] = { ...faq, questionBn: e.target.value };
                                     setCms({ ...cms, pages: { ...cms.pages, faqItems: next } });
                                   }}
-                                  className="flex-1 px-2.5 py-2 rounded bg-[#121C1A] border border-[#F4EFE6]/10 text-xs text-[#A9A297] focus:outline-none focus:border-[#CE8B73]"
+                                  className="atelier-input text-xs py-2"
                                 />
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setCms({
-                                      ...cms,
-                                      pages: {
-                                        ...cms.pages,
-                                        faqItems: cms.pages.faqItems.filter((f) => f.id !== faq.id),
-                                      },
-                                    })
-                                  }
-                                  aria-label="Remove FAQ"
-                                  className="p-2 text-[#A9A297] hover:text-red-400 transition-colors"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
+                                <input
+                                  value={faq.questionEn}
+                                  placeholder="Question (EN)"
+                                  onChange={(e) => {
+                                    const next = [...cms.pages.faqItems];
+                                    next[idx] = { ...faq, questionEn: e.target.value };
+                                    setCms({ ...cms, pages: { ...cms.pages, faqItems: next } });
+                                  }}
+                                  className="atelier-input text-xs py-2"
+                                />
+                              </div>
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                <input
+                                  value={faq.answerBn}
+                                  placeholder="Answer (BN)"
+                                  onChange={(e) => {
+                                    const next = [...cms.pages.faqItems];
+                                    next[idx] = { ...faq, answerBn: e.target.value };
+                                    setCms({ ...cms, pages: { ...cms.pages, faqItems: next } });
+                                  }}
+                                  className="atelier-input text-xs py-2"
+                                />
+                                <div className="flex gap-2">
+                                  <input
+                                    value={faq.answerEn}
+                                    placeholder="Answer (EN)"
+                                    onChange={(e) => {
+                                      const next = [...cms.pages.faqItems];
+                                      next[idx] = { ...faq, answerEn: e.target.value };
+                                      setCms({ ...cms, pages: { ...cms.pages, faqItems: next } });
+                                    }}
+                                    className="atelier-input flex-1 text-xs py-2"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setCms({
+                                        ...cms,
+                                        pages: {
+                                          ...cms.pages,
+                                          faqItems: cms.pages.faqItems.filter((f) => f.id !== faq.id),
+                                        },
+                                      })
+                                    }
+                                    aria-label="Remove FAQ"
+                                    className="p-2 text-[#5A5750] hover:text-red-600 transition-colors"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
                               </div>
                             </div>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="atelier-panel p-5 flex flex-wrap items-center justify-between gap-4">
+                      <input
+                        value={cmsSnapshotLabel}
+                        onChange={(e) => setCmsSnapshotLabel(e.target.value)}
+                        placeholder={
+                          lang === 'bn'
+                            ? 'স্ন্যাপশট নোট (যেমন: ঈদ হিরো ব্যানার আপডেট)...'
+                            : 'Optional snapshot label (e.g. Festive Hero Update)...'
+                        }
+                        className="atelier-input text-xs py-2.5 flex-1 min-w-[220px]"
+                      />
+                      <div className="flex flex-wrap gap-2.5">
+                        {onPreviewCmsDraft && (
+                          <button
+                            type="button"
+                            onClick={() => onPreviewCmsDraft(cms)}
+                            className="atelier-btn-secondary px-4 py-2.5 text-xs inline-flex items-center gap-1.5"
+                          >
+                            <Eye className="w-3.5 h-3.5 text-[#8F6E2C]" />
+                            <span>{lang === 'bn' ? 'লাইভ প্রিভিউ' : 'Live Preview'}</span>
+                          </button>
+                        )}
+                        <button type="submit" className="atelier-btn-primary px-6 py-2.5 text-sm">
+                          {lang === 'bn' ? 'প্রকাশ ও সংরক্ষণ করুন' : 'Publish & Save Snapshot'}
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+
+                  {/* CMS Revision History & 1-Click Restore */}
+                  <div className="atelier-panel p-6 space-y-4">
+                    <div className="flex items-center gap-2 border-b border-[#11110F]/10 pb-3">
+                      <History className="w-4 h-4 text-[#8F6E2C]" />
+                      <h3 className="font-display text-lg font-semibold text-[#11110F]">
+                        {lang === 'bn'
+                          ? `CMS ভার্সন ইতিহাস (${cmsVersions.length})`
+                          : `CMS Revision History (${cmsVersions.length})`}
+                      </h3>
+                    </div>
+                    {cmsVersions.length === 0 ? (
+                      <p className="text-xs text-[#5A5750]">
+                        {lang === 'bn'
+                          ? 'আপনি CMS সংরক্ষণ করলে স্বয়ংক্রিয়ভাবে রিস্টোরযোগ্য ভার্সন তৈরি হবে।'
+                          : 'Each published CMS save creates a restorable revision snapshot here.'}
+                      </p>
+                    ) : (
+                      <div className="divide-y divide-[#11110F]/10">
+                        {cmsVersions.map((ver) => (
+                          <div
+                            key={ver.id}
+                            className="py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+                          >
+                            <div>
+                              <div className="font-medium text-[#11110F]">{ver.label}</div>
+                              <div className="text-[#5A5750] font-mono-num">
+                                {new Date(ver.savedAt).toLocaleString()} · {ver.savedBy}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void handleRestoreCmsVersion(ver)}
+                              className="atelier-btn-secondary px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
+                            >
+                              <RotateCcw className="w-3 h-3 text-[#8F6E2C]" />
+                              <span>{lang === 'bn' ? 'রিস্টোর করুন' : 'Restore'}</span>
+                            </button>
                           </div>
                         ))}
                       </div>
-                    </div>
+                    )}
                   </div>
-
-                  <div className="flex justify-end">
-                    <button type="submit" className="atelier-btn-primary px-7 py-3 text-sm">
-                      {lang === 'bn' ? 'সব CMS পরিবর্তন সংরক্ষণ করুন' : 'Save Full-Site CMS Changes'}
-                    </button>
-                  </div>
-                </form>
+                </div>
               )}
 
-              {/* TAB 3: CATEGORIES & MULTI-VARIANT PRODUCTS */}
+              {/* TAB 4: HIERARCHICAL CATEGORIES & MULTI-VARIANT PRODUCTS */}
               {activeTab === 'catalog' && (
                 <div className="space-y-10">
-                  {/* Category Management */}
                   <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
                     <form
                       onSubmit={editingCat ? handleSaveEditedCategory : handleCreateCategory}
                       className="xl:col-span-5 atelier-panel p-6 space-y-4"
                     >
-                      <div className="flex items-center justify-between border-b border-[#F4EFE6]/10 pb-3">
-                        <h2 className="font-display text-xl font-semibold text-[#F4EFE6] flex items-center gap-2">
-                          <FolderPlus className="w-5 h-5 text-[#CE8B73]" />
-                          <span>{editingCat ? 'Edit Category' : 'Add Category'}</span>
+                      <div className="flex items-center justify-between border-b border-[#11110F]/10 pb-3">
+                        <h2 className="font-display text-xl font-semibold text-[#11110F] flex items-center gap-2">
+                          <FolderPlus className="w-5 h-5 text-[#8F6E2C]" />
+                          <span>{editingCat ? 'Edit Category / Subcategory' : 'Add Category / Subcategory'}</span>
                         </h2>
                         {editingCat && (
                           <button
                             type="button"
                             onClick={() => setEditingCat(null)}
-                            className="text-xs text-[#A9A297] hover:text-[#F4EFE6] underline"
+                            className="text-xs text-[#5A5750] hover:text-[#11110F] underline"
                           >
                             Cancel
                           </button>
                         )}
                       </div>
+
+                      <select
+                        aria-label="Parent Category"
+                        value={editingCat ? editingCat.parentId || '' : newCatParentId}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (editingCat) {
+                            setEditingCat({ ...editingCat, parentId: val || null });
+                          } else {
+                            setNewCatParentId(val);
+                          }
+                        }}
+                        disabled={Boolean(editingCat?.isCore)}
+                        className="atelier-input text-xs py-2"
+                      >
+                        <option value="">Top-Level Department (Level 0)</option>
+                        {categories
+                          .filter((c) => !editingCat || c.id !== editingCat.id)
+                          .map((c) => (
+                            <option key={c.id} value={c.id}>
+                              Subcategory under: {c.nameEn}
+                            </option>
+                          ))}
+                      </select>
+
                       <input
                         required
                         placeholder="Category Name (Bengali)"
@@ -1974,6 +2853,44 @@ export function AdminPortal({
                         }
                         className="atelier-input"
                       />
+                      <input
+                        placeholder="Description (English)"
+                        value={editingCat ? editingCat.descriptionEn : newCatDescEn}
+                        onChange={(e) =>
+                          editingCat
+                            ? setEditingCat({ ...editingCat, descriptionEn: e.target.value })
+                            : setNewCatDescEn(e.target.value)
+                        }
+                        className="atelier-input"
+                      />
+
+                      <div className="grid grid-cols-2 gap-3 items-center text-xs text-[#11110F]">
+                        <input
+                          type="number"
+                          placeholder="Sort Order"
+                          value={editingCat ? editingCat.sortOrder : newCatSortOrder}
+                          onChange={(e) =>
+                            editingCat
+                              ? setEditingCat({ ...editingCat, sortOrder: Number(e.target.value) })
+                              : setNewCatSortOrder(Number(e.target.value))
+                          }
+                          className="atelier-input text-xs py-2 font-mono-num"
+                        />
+                        <label className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={editingCat ? editingCat.isActive : newCatIsActive}
+                            onChange={(e) =>
+                              editingCat
+                                ? setEditingCat({ ...editingCat, isActive: e.target.checked })
+                                : setNewCatIsActive(e.target.checked)
+                            }
+                            className="accent-[#C8A45D]"
+                          />
+                          <span>Active on Storefront</span>
+                        </label>
+                      </div>
+
                       <div className="flex items-center gap-2.5">
                         <input
                           placeholder="Image URL"
@@ -1985,7 +2902,7 @@ export function AdminPortal({
                           }
                           className="atelier-input flex-1 text-xs py-2 font-mono-num"
                         />
-                        <label className="px-3.5 py-2 rounded-lg border border-[#CE8B73]/50 text-xs text-[#F4EFE6] cursor-pointer shrink-0 hover:bg-[#CE8B73]/10 transition-colors">
+                        <label className="atelier-btn-secondary px-3.5 py-2 text-xs cursor-pointer shrink-0">
                           Upload
                           <input
                             type="file"
@@ -1994,7 +2911,7 @@ export function AdminPortal({
                             onChange={(e) => {
                               const f = e.target.files?.[0];
                               if (f)
-                                uploadImageFile(f, (u) =>
+                                void uploadImageFile(f, 'categories', (u) =>
                                   editingCat
                                     ? setEditingCat({ ...editingCat, imageUrl: u })
                                     : setNewCatImage(u)
@@ -2004,71 +2921,86 @@ export function AdminPortal({
                         </label>
                       </div>
                       <button type="submit" className="atelier-btn-primary w-full py-2.5 text-xs">
-                        {editingCat ? 'Save Category Changes' : 'Add Category'}
+                        {editingCat ? 'Save Category Changes' : 'Add Category / Subcategory'}
                       </button>
                     </form>
 
                     <div className="xl:col-span-7 atelier-panel p-6 space-y-4">
-                      <h2 className="font-display text-xl font-semibold text-[#F4EFE6] border-b border-[#F4EFE6]/10 pb-3">
-                        Categories ({categories.length})
+                      <h2 className="font-display text-xl font-semibold text-[#11110F] border-b border-[#11110F]/10 pb-3">
+                        Category Tree ({categories.length})
                       </h2>
-                      <div className="space-y-2.5">
-                        {categories.map((c) => (
-                          <div
-                            key={c.id}
-                            className="flex items-center justify-between gap-4 p-3 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/10"
-                          >
-                            <div className="flex items-center gap-3 min-w-0">
-                              <img
-                                src={c.imageUrl}
-                                alt={c.nameEn}
-                                className="w-12 h-12 rounded-md object-cover shrink-0 border border-[#F4EFE6]/10"
-                              />
-                              <div className="min-w-0">
-                                <div className="text-sm font-medium text-[#F4EFE6] truncate">
-                                  {c.nameBn} / {c.nameEn}
-                                </div>
-                                <div className="text-xs text-[#A9A297] font-mono-num">
-                                  {c.slug}
+                      <div className="space-y-2 max-h-[560px] overflow-y-auto pr-1">
+                        {categories.map((c) => {
+                          const parent = c.parentId
+                            ? categories.find((p) => p.id === c.parentId)
+                            : undefined;
+                          const level = c.level ?? (c.parentId ? 1 : 0);
+                          return (
+                            <div
+                              key={c.id}
+                              style={{ marginLeft: `${Math.min(level, 2) * 18}px` }}
+                              className="flex items-center justify-between gap-4 p-3 rounded-lg bg-[#F3EEE3] border border-[#11110F]/10"
+                            >
+                              <div className="flex items-center gap-3 min-w-0">
+                                <img
+                                  src={c.imageUrl}
+                                  alt={c.nameEn}
+                                  className="w-11 h-11 rounded-md object-cover shrink-0 border border-[#11110F]/10"
+                                />
+                                <div className="min-w-0">
+                                  <div className="text-sm font-medium text-[#11110F] truncate">
+                                    {c.nameBn} / {c.nameEn}
+                                    {c.isCore && (
+                                      <span className="ml-2 text-[10px] font-mono-num text-[#8F6E2C] uppercase">
+                                        [Core]
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-xs text-[#5A5750] font-mono-num">
+                                    {parent ? `${parent.nameEn} → ` : 'Top-Level · '}
+                                    {c.slug}
+                                  </div>
                                 </div>
                               </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingCat(c)}
+                                  aria-label={`Edit ${c.nameEn}`}
+                                  className="p-2 text-[#5A5750] hover:text-[#8F6E2C] transition-colors"
+                                >
+                                  <Edit3 className="w-4 h-4" />
+                                </button>
+                                {!c.isCore && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDeleteCategory(c)}
+                                    aria-label={`Delete ${c.nameEn}`}
+                                    className="p-2 text-[#5A5750] hover:text-red-600 transition-colors"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                )}
+                              </div>
                             </div>
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => setEditingCat(c)}
-                                aria-label={`Edit ${c.nameEn}`}
-                                className="p-2 text-[#A9A297] hover:text-[#CE8B73] transition-colors"
-                              >
-                                <Edit3 className="w-4 h-4" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteCategory(c.id)}
-                                aria-label={`Delete ${c.nameEn}`}
-                                className="p-2 text-[#A9A297] hover:text-red-400 transition-colors"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
                   </div>
 
-                  {/* Multi-Variant & Multi-Image Product Manager */}
+                  {/* Multi-Variant, Multi-Image & SEO Product Manager */}
                   <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
                     <form
                       onSubmit={handleSaveProduct}
                       className="xl:col-span-6 atelier-panel p-6 space-y-4"
                     >
-                      <div className="flex items-center justify-between border-b border-[#F4EFE6]/10 pb-3">
-                        <h2 className="font-display text-xl font-semibold text-[#F4EFE6] flex items-center gap-2">
-                          <Plus className="w-5 h-5 text-[#CE8B73]" />
+                      <div className="flex items-center justify-between border-b border-[#11110F]/10 pb-3">
+                        <h2 className="font-display text-xl font-semibold text-[#11110F] flex items-center gap-2">
+                          <Plus className="w-5 h-5 text-[#8F6E2C]" />
                           <span>
                             {editingProdId
-                              ? 'Edit Product (Full Variants & Gallery)'
+                              ? 'Edit Product (Variants, Sizes & SEO)'
                               : 'Add New Product'}
                           </span>
                         </h2>
@@ -2076,7 +3008,7 @@ export function AdminPortal({
                           <button
                             type="button"
                             onClick={resetProductForm}
-                            className="text-xs text-[#A9A297] hover:text-[#F4EFE6] underline"
+                            className="text-xs text-[#5A5750] hover:text-[#11110F] underline"
                           >
                             Cancel Edit
                           </button>
@@ -2129,19 +3061,74 @@ export function AdminPortal({
                         />
                       </div>
 
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <input
+                          placeholder="Sizes (comma separated, e.g. EU 36, EU 37, EU 38)"
+                          value={prodSizesText}
+                          onChange={(e) => setProdSizesText(e.target.value)}
+                          className="atelier-input text-xs py-2"
+                        />
+                        <input
+                          placeholder="Colors (comma separated, e.g. Emerald, Ivory)"
+                          value={prodColorsText}
+                          onChange={(e) => setProdColorsText(e.target.value)}
+                          className="atelier-input text-xs py-2"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        <input
+                          placeholder="SEO Title"
+                          value={prodSeoTitle}
+                          onChange={(e) => setProdSeoTitle(e.target.value)}
+                          className="atelier-input text-xs py-2"
+                        />
+                        <input
+                          placeholder="SEO Meta Description"
+                          value={prodSeoDesc}
+                          onChange={(e) => setProdSeoDesc(e.target.value)}
+                          className="atelier-input text-xs py-2"
+                        />
+                        <input
+                          placeholder="Tags (comma separated)"
+                          value={prodTagsText}
+                          onChange={(e) => setProdTagsText(e.target.value)}
+                          className="atelier-input text-xs py-2"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <select
                           aria-label="Product Category"
                           value={prodCatId}
-                          onChange={(e) => setProdCatId(e.target.value)}
-                          className="col-span-2 atelier-input text-xs py-2"
+                          onChange={(e) => {
+                            setProdCatId(e.target.value);
+                            setProdSubcategoryId('');
+                          }}
+                          className="atelier-input text-xs py-2"
                         >
-                          {categories.map((c) => (
+                          {topLevelCategories.map((c) => (
                             <option key={c.id} value={c.id}>
                               {c.nameBn} ({c.nameEn})
                             </option>
                           ))}
                         </select>
+                        <select
+                          aria-label="Product Subcategory"
+                          value={prodSubcategoryId}
+                          onChange={(e) => setProdSubcategoryId(e.target.value)}
+                          className="atelier-input text-xs py-2"
+                        >
+                          <option value="">No Subcategory / General</option>
+                          {availableSubcategoriesForProd.map((sc) => (
+                            <option key={sc.id} value={sc.id}>
+                              {sc.nameBn} ({sc.nameEn})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                         <input
                           type="number"
                           required
@@ -2158,21 +3145,21 @@ export function AdminPortal({
                           onChange={(e) => setProdComparePrice(e.target.value)}
                           className="atelier-input text-xs py-2 font-mono-num"
                         />
-                      </div>
-
-                      <div className="grid grid-cols-3 gap-3 items-center text-xs text-[#F4EFE6]">
                         <input
                           placeholder="Base SKU"
                           value={prodSku}
                           onChange={(e) => setProdSku(e.target.value)}
                           className="atelier-input text-xs py-2 font-mono-num"
                         />
+                      </div>
+
+                      <div className="flex flex-wrap gap-5 items-center text-xs text-[#11110F]">
                         <label className="flex items-center gap-2 cursor-pointer">
                           <input
                             type="checkbox"
                             checked={prodFeatured}
                             onChange={(e) => setProdFeatured(e.target.checked)}
-                            className="accent-[#CE8B73]"
+                            className="accent-[#C8A45D]"
                           />
                           <span>Featured</span>
                         </label>
@@ -2181,22 +3168,22 @@ export function AdminPortal({
                             type="checkbox"
                             checked={prodIsActive}
                             onChange={(e) => setProdIsActive(e.target.checked)}
-                            className="accent-[#CE8B73]"
+                            className="accent-[#C8A45D]"
                           />
                           <span>Active</span>
                         </label>
                       </div>
 
                       {/* Multi-Image Gallery Manager */}
-                      <div className="p-4 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/10 space-y-3">
-                        <div className="text-xs font-semibold text-[#CE8B73]">
+                      <div className="p-4 rounded-lg bg-[#F3EEE3] border border-[#11110F]/10 space-y-3">
+                        <div className="text-xs font-semibold text-[#8F6E2C]">
                           Product Images ({prodImages.length})
                         </div>
                         <div className="flex flex-wrap gap-2.5">
                           {prodImages.map((imgUrl, idx) => (
                             <div
                               key={`${imgUrl}-${idx}`}
-                              className="relative w-16 h-20 rounded border border-[#F4EFE6]/20 overflow-hidden group"
+                              className="relative w-16 h-20 rounded border border-[#11110F]/15 overflow-hidden group"
                             >
                               <img src={imgUrl} alt="" className="w-full h-full object-cover" />
                               {prodImages.length > 1 && (
@@ -2206,7 +3193,7 @@ export function AdminPortal({
                                     setProdImages((prev) => prev.filter((_, i) => i !== idx))
                                   }
                                   aria-label="Remove image"
-                                  className="absolute top-1 right-1 w-5 h-5 rounded-full bg-[#0B1211]/85 text-red-300 text-[10px] flex items-center justify-center"
+                                  className="absolute top-1 right-1 w-5 h-5 rounded-full bg-[#11110F]/85 text-red-200 text-[10px] flex items-center justify-center"
                                 >
                                   ×
                                 </button>
@@ -2219,7 +3206,7 @@ export function AdminPortal({
                             placeholder="Add Image URL..."
                             value={newImageUrlInput}
                             onChange={(e) => setNewImageUrlInput(e.target.value)}
-                            className="flex-1 min-w-[160px] px-2.5 py-1.5 rounded bg-[#121C1A] border border-[#F4EFE6]/15 text-xs text-[#F4EFE6] focus:outline-none focus:border-[#CE8B73]"
+                            className="atelier-input flex-1 min-w-[160px] text-xs py-1.5"
                           />
                           <button
                             type="button"
@@ -2233,7 +3220,7 @@ export function AdminPortal({
                           >
                             Add URL
                           </button>
-                          <label className="px-3 py-1.5 rounded border border-[#CE8B73]/50 text-xs text-[#CE8B73] cursor-pointer hover:bg-[#CE8B73]/10 transition-colors">
+                          <label className="atelier-btn-secondary px-3 py-1.5 text-xs cursor-pointer">
                             Upload
                             <input
                               type="file"
@@ -2242,26 +3229,39 @@ export function AdminPortal({
                               onChange={(e) => {
                                 const f = e.target.files?.[0];
                                 if (f)
-                                  uploadImageFile(f, (u) => setProdImages((prev) => [...prev, u]));
+                                  void uploadImageFile(f, 'products', (u) =>
+                                    setProdImages((prev) => [...prev, u])
+                                  );
                               }}
                             />
                           </label>
                         </div>
                       </div>
 
-                      {/* Multi-Variant Editor (Sizes / Shades / Stock / Price Delta) */}
-                      <div className="p-4 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/10 space-y-3">
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs font-semibold text-[#CE8B73]">
+                      {/* Multi-Variant Editor */}
+                      <div className="p-4 rounded-lg bg-[#F3EEE3] border border-[#11110F]/10 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-[#8F6E2C]">
                             Product Variants ({prodVariants.length})
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => setProdVariants((prev) => [...prev, EMPTY_VARIANT()])}
-                            className="px-2.5 py-1 rounded border border-[#CE8B73]/50 text-[11px] text-[#CE8B73] hover:bg-[#CE8B73]/10 transition-colors"
-                          >
-                            + Add Variant
-                          </button>
+                          <div className="flex flex-wrap gap-2">
+                            {prodCatId === 'cat-cosmetics' && (
+                              <button
+                                type="button"
+                                onClick={() => setProdVariants(COSMETICS_SHADE_PRESET(prodSku))}
+                                className="atelier-btn-secondary px-2.5 py-1 text-[11px] text-[#8F6E2C]"
+                              >
+                                Cosmetics Preset (Shade 1 &amp; Shade 2)
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setProdVariants((prev) => [...prev, EMPTY_VARIANT()])}
+                              className="atelier-btn-secondary px-2.5 py-1 text-[11px]"
+                            >
+                              + Add Variant
+                            </button>
+                          </div>
                         </div>
                         <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
                           {prodVariants.map((v, idx) => (
@@ -2277,7 +3277,7 @@ export function AdminPortal({
                                   next[idx] = { ...v, labelBn: e.target.value };
                                   setProdVariants(next);
                                 }}
-                                className="col-span-3 px-2 py-1.5 rounded bg-[#121C1A] border border-[#F4EFE6]/10 text-[#F4EFE6]"
+                                className="col-span-3 atelier-input px-2 py-1.5 text-[11px]"
                               />
                               <input
                                 value={v.labelEn}
@@ -2287,7 +3287,7 @@ export function AdminPortal({
                                   next[idx] = { ...v, labelEn: e.target.value };
                                   setProdVariants(next);
                                 }}
-                                className="col-span-3 px-2 py-1.5 rounded bg-[#121C1A] border border-[#F4EFE6]/10 text-[#F4EFE6]"
+                                className="col-span-3 atelier-input px-2 py-1.5 text-[11px]"
                               />
                               <input
                                 value={v.sku}
@@ -2297,7 +3297,7 @@ export function AdminPortal({
                                   next[idx] = { ...v, sku: e.target.value };
                                   setProdVariants(next);
                                 }}
-                                className="col-span-2 px-2 py-1.5 rounded bg-[#121C1A] border border-[#F4EFE6]/10 font-mono-num text-[#F4EFE6]"
+                                className="col-span-2 atelier-input px-2 py-1.5 text-[11px] font-mono-num"
                               />
                               <input
                                 type="number"
@@ -2309,7 +3309,7 @@ export function AdminPortal({
                                   next[idx] = { ...v, stock: Math.max(0, Number(e.target.value)) };
                                   setProdVariants(next);
                                 }}
-                                className="col-span-2 px-2 py-1.5 rounded bg-[#121C1A] border border-[#F4EFE6]/10 font-mono-num text-[#F4EFE6]"
+                                className="col-span-2 atelier-input px-2 py-1.5 text-[11px] font-mono-num"
                               />
                               <input
                                 type="number"
@@ -2321,7 +3321,7 @@ export function AdminPortal({
                                   next[idx] = { ...v, priceDeltaBDT: Number(e.target.value) };
                                   setProdVariants(next);
                                 }}
-                                className="col-span-1 px-1.5 py-1.5 rounded bg-[#121C1A] border border-[#F4EFE6]/10 font-mono-num text-[#F4EFE6]"
+                                className="col-span-1 atelier-input px-1.5 py-1.5 text-[11px] font-mono-num"
                               />
                               {prodVariants.length > 1 && (
                                 <button
@@ -2330,7 +3330,7 @@ export function AdminPortal({
                                     setProdVariants((prev) => prev.filter((_, i) => i !== idx))
                                   }
                                   aria-label="Remove variant"
-                                  className="col-span-1 text-[#A9A297] hover:text-red-400 flex justify-center"
+                                  className="col-span-1 text-[#5A5750] hover:text-red-600 flex justify-center"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>
@@ -2341,51 +3341,238 @@ export function AdminPortal({
                       </div>
 
                       <button type="submit" className="atelier-btn-primary w-full py-3 text-xs">
-                        {editingProdId ? 'Update Product' : 'Create Product'}
+                        {editingProdId ? 'Update Product & Live Stock' : 'Create Product'}
                       </button>
                     </form>
 
-                    {/* Product List */}
                     <div className="xl:col-span-6 atelier-panel p-6 space-y-4">
-                      <h2 className="font-display text-xl font-semibold text-[#F4EFE6] border-b border-[#F4EFE6]/10 pb-3">
+                      <h2 className="font-display text-xl font-semibold text-[#11110F] border-b border-[#11110F]/10 pb-3">
                         Catalog Inventory ({products.length})
                       </h2>
                       <div className="space-y-3 max-h-[700px] overflow-y-auto pr-1">
-                        {products.map((p) => (
-                          <div
-                            key={p.id}
-                            className="flex items-center justify-between gap-3 p-3.5 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/10 hover:border-[#F4EFE6]/25 transition-colors"
-                          >
-                            <div className="flex items-center gap-3 min-w-0">
-                              <img
-                                src={p.images[0]}
-                                alt={p.titleEn}
-                                className="w-12 h-14 rounded object-cover shrink-0 border border-[#F4EFE6]/10"
-                              />
-                              <div className="min-w-0">
-                                <div className="text-sm font-medium text-[#F4EFE6] truncate">
-                                  {p.titleEn}
-                                </div>
-                                <div className="text-xs text-[#A9A297] font-mono-num mt-0.5">
-                                  {formatBDT(p.priceBDT, lang)} · {p.variants.length} variants ·
-                                  Stock: {getTotalProductStock(p)}
+                        {products.map((p) => {
+                          const subcat = p.subcategoryId
+                            ? categories.find((c) => c.id === p.subcategoryId)
+                            : undefined;
+                          return (
+                            <div
+                              key={p.id}
+                              className="flex items-center justify-between gap-3 p-3.5 rounded-lg bg-[#F3EEE3] border border-[#11110F]/10 hover:border-[#C8A45D]/60 transition-colors"
+                            >
+                              <div className="flex items-center gap-3 min-w-0">
+                                <img
+                                  src={p.images[0]}
+                                  alt={p.titleEn}
+                                  className="w-12 h-14 rounded object-cover shrink-0 border border-[#11110F]/10"
+                                />
+                                <div className="min-w-0">
+                                  <div className="text-sm font-medium text-[#11110F] truncate">
+                                    {p.titleEn}
+                                  </div>
+                                  <div className="text-xs text-[#5A5750] font-mono-num mt-0.5">
+                                    {formatBDT(p.priceBDT, lang)} · {p.variants.length} variants ·
+                                    Stock: {getTotalProductStock(p)}
+                                    {subcat ? ` · ${subcat.nameEn}` : ''}
+                                  </div>
                                 </div>
                               </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => startEditProduct(p)}
+                                  aria-label={`Edit ${p.titleEn}`}
+                                  className="atelier-btn-secondary px-3 py-1.5 text-xs text-[#8F6E2C]"
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeleteProduct(p.id)}
+                                  aria-label={`Delete ${p.titleEn}`}
+                                  className="p-2 text-[#5A5750] hover:text-red-600 transition-colors"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
                             </div>
-                            <div className="flex items-center gap-2 shrink-0">
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* TAB 5: PROMO CODES & FUNNEL PAGES CRUD */}
+              {activeTab === 'promo' && (
+                <div className="space-y-8">
+                  {/* Promo Codes CRUD */}
+                  <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+                    <form
+                      onSubmit={handleSavePromoCode}
+                      className="xl:col-span-5 atelier-panel border-[#C8A45D]/45 p-6 space-y-4"
+                    >
+                      <div className="flex items-center justify-between border-b border-[#11110F]/10 pb-3">
+                        <h2 className="font-display text-xl font-semibold text-[#11110F] flex items-center gap-2">
+                          <Tag className="w-4 h-4 text-[#8F6E2C]" />
+                          <span>{editingCodeId ? 'Edit Promo Code' : 'Create Promo Code'}</span>
+                        </h2>
+                        {editingCodeId && (
+                          <button
+                            type="button"
+                            onClick={resetPromoCodeForm}
+                            className="text-xs text-[#5A5750] underline"
+                          >
+                            Cancel
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3">
+                        <input
+                          required
+                          placeholder="CODE (e.g. ELEGANCE10)"
+                          value={codeValue}
+                          onChange={(e) => setCodeValue(e.target.value.toUpperCase())}
+                          className="atelier-input text-xs py-2 font-mono-num uppercase"
+                        />
+                        <input
+                          type="number"
+                          required
+                          min={1}
+                          max={90}
+                          placeholder="Discount %"
+                          value={codePercent}
+                          onChange={(e) => setCodePercent(Number(e.target.value))}
+                          className="atelier-input text-xs py-2 font-mono-num"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <input
+                          placeholder="Description (BN)"
+                          value={codeDescBn}
+                          onChange={(e) => setCodeDescBn(e.target.value)}
+                          className="atelier-input text-xs py-2"
+                        />
+                        <input
+                          placeholder="Description (EN)"
+                          value={codeDescEn}
+                          onChange={(e) => setCodeDescEn(e.target.value)}
+                          className="atelier-input text-xs py-2"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                        <div>
+                          <label className="block text-[11px] text-[#5A5750] mb-1">
+                            Min Order (BDT)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={codeMinOrder}
+                            onChange={(e) => setCodeMinOrder(Number(e.target.value))}
+                            className="atelier-input text-xs py-2 font-mono-num"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-[#5A5750] mb-1">
+                            Max Cap (BDT)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={codeMaxDiscount}
+                            onChange={(e) => setCodeMaxDiscount(e.target.value)}
+                            className="atelier-input text-xs py-2 font-mono-num"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-[#5A5750] mb-1">
+                            Usage Limit
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            value={codeUsageLimit}
+                            onChange={(e) => setCodeUsageLimit(e.target.value)}
+                            className="atelier-input text-xs py-2 font-mono-num"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3 items-center text-xs text-[#11110F]">
+                        <div>
+                          <label className="block text-[11px] text-[#5A5750] mb-1">
+                            Expires On
+                          </label>
+                          <input
+                            type="date"
+                            value={codeExpiresAt}
+                            onChange={(e) => setCodeExpiresAt(e.target.value)}
+                            className="atelier-input text-xs py-2 font-mono-num"
+                          />
+                        </div>
+                        <label className="flex items-center gap-2 cursor-pointer pt-4">
+                          <input
+                            type="checkbox"
+                            checked={codeIsActive}
+                            onChange={(e) => setCodeIsActive(e.target.checked)}
+                            className="accent-[#C8A45D]"
+                          />
+                          <span>Active for Checkout</span>
+                        </label>
+                      </div>
+
+                      <button type="submit" className="atelier-btn-primary w-full py-2.5 text-xs">
+                        {editingCodeId ? 'Update Promo Code' : 'Save Promo Code'}
+                      </button>
+                    </form>
+
+                    <div className="xl:col-span-7 atelier-panel p-6 space-y-4">
+                      <h2 className="font-display text-xl font-semibold text-[#11110F] border-b border-[#11110F]/10 pb-3">
+                        Active &amp; Archived Promo Codes ({promoCodes.length})
+                      </h2>
+                      <div className="space-y-2.5">
+                        {promoCodes.map((pc) => (
+                          <div
+                            key={pc.id}
+                            className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-lg bg-[#F3EEE3] border border-[#11110F]/10 text-xs"
+                          >
+                            <div className="space-y-0.5">
+                              <div className="flex items-center gap-2">
+                                <span className="font-mono-num font-bold text-sm text-[#11110F]">
+                                  {pc.code}
+                                </span>
+                                <span className="font-mono-num px-2 py-0.5 rounded bg-[#11110F] text-[#C8A45D] text-[10px]">
+                                  {pc.discountPercent}% OFF
+                                </span>
+                                {!pc.isActive && (
+                                  <span className="text-[10px] text-red-700 font-semibold">
+                                    Inactive
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[#5A5750]">
+                                {lang === 'bn' ? pc.descriptionBn : pc.descriptionEn} · Min{' '}
+                                {formatBDT(pc.minOrderBDT, lang)} · Used {pc.usedCount}
+                                {pc.usageLimit ? `/${pc.usageLimit}` : ''}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2">
                               <button
                                 type="button"
-                                onClick={() => startEditProduct(p)}
-                                aria-label={`Edit ${p.titleEn}`}
-                                className="atelier-btn-secondary px-3 py-1.5 text-xs text-[#CE8B73]"
+                                onClick={() => startEditPromoCode(pc)}
+                                className="atelier-btn-secondary px-3 py-1.5 text-xs"
                               >
                                 Edit
                               </button>
                               <button
                                 type="button"
-                                onClick={() => handleDeleteProduct(p.id)}
-                                aria-label={`Delete ${p.titleEn}`}
-                                className="p-2 text-[#A9A297] hover:text-red-400 transition-colors"
+                                onClick={() => void handleDeletePromoCode(pc.id)}
+                                aria-label={`Delete ${pc.code}`}
+                                className="p-2 text-[#5A5750] hover:text-red-600"
                               >
                                 <Trash2 className="w-4 h-4" />
                               </button>
@@ -2395,18 +3582,14 @@ export function AdminPortal({
                       </div>
                     </div>
                   </div>
-                </div>
-              )}
 
-              {/* TAB 4: PROMO FUNNEL PAGES CRUD */}
-              {activeTab === 'promo' && (
-                <div className="space-y-6">
+                  {/* Promo Funnel Pages */}
                   <form
                     onSubmit={handleCreatePromo}
-                    className="atelier-panel border-[#CE8B73]/30 p-6 space-y-4"
+                    className="atelier-panel border-[#C8A45D]/40 p-6 space-y-4"
                   >
-                    <h2 className="font-display text-xl font-semibold text-[#F4EFE6]">
-                      Create New Promo Funnel
+                    <h2 className="font-display text-xl font-semibold text-[#11110F]">
+                      Create New Promo Landing Funnel
                     </h2>
                     <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
                       <input
@@ -2441,7 +3624,7 @@ export function AdminPortal({
                           value={newPromoPrice}
                           onChange={(e) => setNewPromoPrice(Number(e.target.value))}
                           placeholder="Offer Price"
-                          className="w-28 px-3 py-2 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/15 text-xs font-mono-num text-[#F4EFE6] focus:outline-none focus:border-[#CE8B73]"
+                          className="atelier-input w-28 text-xs py-2 font-mono-num"
                         />
                         <button type="submit" className="atelier-btn-primary flex-1 px-4 py-2 text-xs">
                           Create Funnel
@@ -2454,7 +3637,7 @@ export function AdminPortal({
                     <div key={pp.id} className="atelier-panel p-6 space-y-4">
                       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                         <div>
-                          <label className="block text-xs text-[#A9A297] mb-1.5">
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
                             Promo Title (BN)
                           </label>
                           <input
@@ -2470,7 +3653,7 @@ export function AdminPortal({
                           />
                         </div>
                         <div>
-                          <label className="block text-xs text-[#A9A297] mb-1.5">
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
                             Promo Title (EN)
                           </label>
                           <input
@@ -2486,7 +3669,7 @@ export function AdminPortal({
                           />
                         </div>
                         <div>
-                          <label className="block text-xs text-[#A9A297] mb-1.5">
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
                             Offer Price (BDT)
                           </label>
                           <input
@@ -2505,8 +3688,8 @@ export function AdminPortal({
                           />
                         </div>
                       </div>
-                      <div className="flex items-center justify-between gap-4 pt-2 border-t border-[#F4EFE6]/10">
-                        <label className="flex items-center gap-2 text-xs text-[#F4EFE6] cursor-pointer">
+                      <div className="flex items-center justify-between gap-4 pt-2 border-t border-[#11110F]/10">
+                        <label className="flex items-center gap-2 text-xs text-[#11110F] cursor-pointer">
                           <input
                             type="checkbox"
                             checked={pp.isPublished}
@@ -2517,30 +3700,27 @@ export function AdminPortal({
                                 )
                               )
                             }
-                            className="accent-[#CE8B73]"
+                            className="accent-[#C8A45D]"
                           />
                           <span>Published</span>
                         </label>
                         <div className="flex gap-2">
                           <button
                             type="button"
-                            onClick={() => handleDeletePromo(pp.id)}
-                            className="px-3.5 py-2 rounded-lg border border-red-400/30 text-xs text-red-300 hover:bg-red-950/40 transition-colors"
+                            onClick={() => void handleDeletePromo(pp.id)}
+                            className="px-3.5 py-2 rounded-lg border border-red-200 text-xs text-red-700 hover:bg-red-50 transition-colors"
                           >
                             Delete
                           </button>
                           <button
                             type="button"
                             onClick={async () => {
-                              if (!adminToken) return;
-                              const res = await fetch(`/api/admin/promo-pages/${pp.id}`, {
-                                method: 'PUT',
-                                headers: authHeaders(),
-                                body: JSON.stringify(pp),
-                              });
-                              if (res.ok) {
+                              try {
+                                await savePromoPageInSupabase(pp);
                                 onStorefrontDataChanged();
                                 showNotice('Promotional landing page updated.');
+                              } catch (err) {
+                                setErrorMsg(parseError(err));
                               }
                             }}
                             className="atelier-btn-primary px-4 py-2 text-xs"
@@ -2554,7 +3734,7 @@ export function AdminPortal({
                 </div>
               )}
 
-              {/* TAB 5: PAYMENTS CONFIGURATION */}
+              {/* TAB 6: PAYMENTS CONFIGURATION */}
               {activeTab === 'payments' && cms && (
                 <AdminPaymentsSection
                   lang={lang}
@@ -2564,24 +3744,26 @@ export function AdminPortal({
                 />
               )}
 
-              {/* TAB 6: TRACKING & ANALYTICS */}
+              {/* TAB 7: TRACKING & META CAPI */}
               {activeTab === 'tracking' && tracking && (
                 <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
                   <form
-                    onSubmit={handleSaveTracking}
+                    onSubmit={handleSaveIntegrations}
                     className="xl:col-span-6 atelier-panel p-6 space-y-4"
                   >
-                    <h2 className="font-display text-xl font-semibold text-[#F4EFE6]">
-                      Meta Business, GTM, Stape & TikTok Setup
+                    <h2 className="font-display text-xl font-semibold text-[#11110F]">
+                      Google Tag Manager, Meta Pixel & Server-Side CAPI
                     </h2>
-                    <p className="text-xs text-[#A9A297] leading-relaxed">
-                      Stores your real Pixel/Container IDs and internal audit logs. Live external
-                      CAPI and ad-network HTTP dispatch should be connected to your Stape/Meta
-                      endpoint when deploying with production tokens.
+                    <p className="text-xs text-[#5A5750] leading-relaxed">
+                      Public Pixel/GTM IDs sync automatically to storefront scripts. Your{' '}
+                      <span className="font-mono-num text-[#8F6E2C]">META_CAPI_ACCESS_TOKEN</span> and{' '}
+                      <span className="font-mono-num text-[#8F6E2C]">META_PIXEL_ID</span> live securely
+                      inside Cloudflare Worker Secrets for SHA-256 PII hashed relay at{' '}
+                      <span className="font-mono-num text-[#11110F]">/api/tracking/meta-capi</span>.
                     </p>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                       <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                        <label className="block text-xs text-[#5A5750] mb-1.5">
                           Meta Business ID
                         </label>
                         <input
@@ -2593,7 +3775,7 @@ export function AdminPortal({
                         />
                       </div>
                       <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                        <label className="block text-xs text-[#5A5750] mb-1.5">
                           Meta Pixel ID
                         </label>
                         <input
@@ -2605,8 +3787,8 @@ export function AdminPortal({
                         />
                       </div>
                       <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          GTM Container ID
+                        <label className="block text-xs text-[#5A5750] mb-1.5">
+                          GTM Container ID (GTM-XXXX)
                         </label>
                         <input
                           value={tracking.gtmContainerId}
@@ -2617,7 +3799,7 @@ export function AdminPortal({
                         />
                       </div>
                       <div>
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
+                        <label className="block text-xs text-[#5A5750] mb-1.5">
                           TikTok Pixel ID
                         </label>
                         <input
@@ -2628,89 +3810,73 @@ export function AdminPortal({
                           className="atelier-input text-xs py-2 font-mono-num"
                         />
                       </div>
-                      <div className="sm:col-span-2">
-                        <label className="block text-xs text-[#A9A297] mb-1.5">
-                          Stape Server-Side Container URL
-                        </label>
-                        <input
-                          value={tracking.stapeServerUrl}
-                          onChange={(e) =>
-                            setTracking({ ...tracking, stapeServerUrl: e.target.value })
-                          }
-                          className="atelier-input text-xs py-2 font-mono-num"
-                        />
-                      </div>
                     </div>
-                    <label className="flex items-center gap-2 text-xs text-[#F4EFE6] cursor-pointer">
+                    <label className="flex items-center gap-2 text-xs text-[#11110F] cursor-pointer">
                       <input
                         type="checkbox"
                         checked={tracking.metaCapiEnabled}
                         onChange={(e) =>
                           setTracking({ ...tracking, metaCapiEnabled: e.target.checked })
                         }
-                        className="accent-[#CE8B73]"
+                        className="accent-[#C8A45D]"
                       />
-                      <span>Enable Meta Server-Side Conversion API (CAPI) Config</span>
+                      <span>Enable Meta Server-Side Conversion API (CAPI) Deduplication</span>
                     </label>
                     <button type="submit" className="atelier-btn-primary px-5 py-2.5 text-xs">
-                      Save Tracking Configuration
+                      Save Tracking Settings
                     </button>
                   </form>
 
                   <div className="xl:col-span-6 atelier-panel p-6 space-y-4">
-                    <h2 className="font-display text-xl font-semibold text-[#F4EFE6] border-b border-[#F4EFE6]/10 pb-3">
-                      E-Commerce Event Audit Log
-                    </h2>
-                    <div className="max-h-96 overflow-y-auto divide-y divide-[#F4EFE6]/10 text-xs pr-1">
-                      {trackingEvents.map((ev) => (
-                        <div key={ev.id} className="py-3 flex items-center justify-between gap-3">
-                          <div>
-                            <div className="text-[#F4EFE6] font-medium">
-                              {ev.eventName}{' '}
-                              <span className="text-[#CE8B73]">· {ev.platform}</span>
-                            </div>
-                            <div className="text-[#A9A297] mt-0.5">
-                              {ev.metadata || ev.orderNumber}
-                            </div>
-                          </div>
-                          <div className="text-right font-mono-num text-[#A9A297] shrink-0">
-                            {ev.valueBDT ? formatBDT(ev.valueBDT, lang) : '—'}
-                          </div>
-                        </div>
-                      ))}
+                    <div className="flex items-center justify-between border-b border-[#11110F]/10 pb-3">
+                      <h2 className="font-display text-xl font-semibold text-[#11110F]">
+                        Meta CAPI Worker Diagnostics
+                      </h2>
+                      <button
+                        type="button"
+                        onClick={() => void handleTestCapiRelay()}
+                        className="atelier-btn-secondary px-4 py-2 text-xs"
+                      >
+                        Send Test CAPI Event
+                      </button>
                     </div>
+                    <p className="text-xs text-[#5A5750] leading-relaxed">
+                      Every ViewContent, AddToCart, InitiateCheckout, and Purchase event fires
+                      with a shared <span className="font-mono-num text-[#8F6E2C]">event_id</span>{' '}
+                      across GTM dataLayer, Meta Pixel, and Cloudflare Worker Meta CAPI.
+                    </p>
+                    {capiTestOutput && (
+                      <pre className="p-4 rounded-lg bg-[#11110F] border border-[#C8A45D]/30 text-xs font-mono-num text-[#F3EEE3] whitespace-pre-wrap overflow-x-auto">
+                        {capiTestOutput}
+                      </pre>
+                    )}
                   </div>
                 </div>
               )}
 
-              {/* TAB 7: SELF-HOSTED AI, AGENT A/B GOVERNANCE & STUDIO */}
-              {activeTab === 'ai' && aiConfig && agentConfig && (
+              {/* TAB 8: AGENT A & B STUDIO */}
+              {activeTab === 'ai' && agentConfig && (
                 <AdminAgentSection
                   lang={lang}
-                  aiConfig={aiConfig}
-                  setAiConfig={setAiConfig}
                   agentConfig={agentConfig}
                   setAgentConfig={setAgentConfig}
-                  agentAuditLogs={agentAuditLogs}
-                  agentApprovals={agentApprovals}
-                  envSecretConfigured={envSecretConfigured}
-                  maskedSecretPreview={maskedSecretPreview}
                   categories={categories}
                   products={products}
-                  onSaveAiConfig={handleSaveAiConfig}
-                  onTestAiConnection={handleTestAiConnection}
-                  onSaveAgentConfig={handleSaveAgentConfig}
-                  onRunAgentTool={handleRunAgentTool}
+                  onSaveAgentConfig={handleSaveIntegrations}
+                  onTestWorkerAi={handleTestWorkerAi}
                   onRunAgentCommand={handleRunAgentCommand}
-                  onApprovalDecision={handleApprovalDecision}
+                  pendingApproval={pendingAgentApproval}
+                  onCancelPendingApproval={() => setPendingAgentApproval(null)}
                   aiBusy={aiBusy}
+                  workerStatusText={workerStatusText}
                   agentCommandOutput={agentCommandOutput}
-                  aiTopic={aiTopic}
-                  setAiTopic={setAiTopic}
-                  aiMode={aiMode}
-                  setAiMode={setAiMode}
-                  aiOutput={aiOutput}
-                  onGenerateAiCopy={handleGenerateAiCopy}
+                  seoTopic={seoTopic}
+                  setSeoTopic={setSeoTopic}
+                  seoCategoryName={seoCategoryName}
+                  setSeoCategoryName={setSeoCategoryName}
+                  generatedSeoPack={generatedSeoPack}
+                  onGenerateSeoPack={handleGenerateSeoPack}
+                  onApplySeoPackToProductForm={handleApplySeoPackToProductForm}
                   renderingReel={renderingReel}
                   videoUrl={videoUrl}
                   canvasRef={canvasRef}

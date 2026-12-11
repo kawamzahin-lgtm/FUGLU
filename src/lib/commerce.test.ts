@@ -4,14 +4,19 @@ import {
   HIGH_RISK_AGENT_TOOLS,
   calculateCartTotals,
   calculateShippingFee,
+  evaluatePromoCode,
   formatBDT,
+  getDescendantCategoryIds,
   getTotalProductStock,
   isAgentToolAuthorized,
   isSafeMediaUrl,
   isValidPublicHttpUrl,
   maskSecretValue,
   type AgentPermissionKey,
+  type Category,
+  type PromoCode,
 } from './commerce';
+import { DEFAULT_CATEGORIES, DEFAULT_PRODUCTS } from './defaultSeed';
 
 test('calculateShippingFee applies Dhaka, outside Dhaka, and free threshold accurately', () => {
   assert.equal(calculateShippingFee('dhaka', 1500, 5000, 70, 130), 70);
@@ -20,7 +25,7 @@ test('calculateShippingFee applies Dhaka, outside Dhaka, and free threshold accu
   assert.equal(calculateShippingFee('dhaka', 0, 5000, 70, 130), 0);
 });
 
-test('calculateCartTotals computes itemCount, subtotal, deliveryFee, and total', () => {
+test('calculateCartTotals computes itemCount, subtotal, discount, deliveryFee, and total', () => {
   const result = calculateCartTotals(
     [
       { unitPriceBDT: 2000, quantity: 2 },
@@ -29,12 +34,108 @@ test('calculateCartTotals computes itemCount, subtotal, deliveryFee, and total',
     'dhaka',
     5000,
     70,
-    130
+    130,
+    450
   );
   assert.equal(result.itemCount, 3);
   assert.equal(result.subtotalBDT, 4500);
+  assert.equal(result.discountBDT, 450);
   assert.equal(result.deliveryFeeBDT, 70);
-  assert.equal(result.totalBDT, 4570);
+  assert.equal(result.totalBDT, 4120);
+});
+
+test('evaluatePromoCode validates active code, min order, cap, expiry, and usage limit', () => {
+  const promo: PromoCode = {
+    id: 'code-test',
+    code: 'ELEGANCE10',
+    descriptionBn: '১০% ছাড়',
+    descriptionEn: '10% off',
+    discountPercent: 10,
+    minOrderBDT: 2500,
+    maxDiscountBDT: 1000,
+    startsAt: '2026-01-01T00:00:00.000Z',
+    expiresAt: '2027-12-31T23:59:59.000Z',
+    usageLimit: 100,
+    usedCount: 5,
+    isActive: true,
+  };
+
+  const tooLow = evaluatePromoCode(promo, 1500, '2026-06-01T00:00:00.000Z');
+  assert.equal(tooLow.valid, false);
+
+  const ok = evaluatePromoCode(promo, 4000, '2026-06-01T00:00:00.000Z');
+  assert.equal(ok.valid, true);
+  assert.equal(ok.discountBDT, 400);
+
+  const capped = evaluatePromoCode(promo, 15000, '2026-06-01T00:00:00.000Z');
+  assert.equal(capped.valid, true);
+  assert.equal(capped.discountBDT, 1000);
+
+  const expired = evaluatePromoCode(promo, 4000, '2028-01-01T00:00:00.000Z');
+  assert.equal(expired.valid, false);
+});
+
+test('getDescendantCategoryIds collects nested level-1 and level-2 categories cleanly', () => {
+  const tree: Category[] = [
+    {
+      id: 'root',
+      slug: 'three-piece',
+      parentId: null,
+      level: 0,
+      nameBn: 'থ্রি পিস',
+      nameEn: 'Three Piece',
+      descriptionBn: '',
+      descriptionEn: '',
+      imageUrl: '',
+      sortOrder: 1,
+      isActive: true,
+    },
+    {
+      id: 'l1',
+      slug: 'stitched',
+      parentId: 'root',
+      level: 1,
+      nameBn: 'স্টিচড',
+      nameEn: 'Stitched',
+      descriptionBn: '',
+      descriptionEn: '',
+      imageUrl: '',
+      sortOrder: 2,
+      isActive: true,
+    },
+    {
+      id: 'l2',
+      slug: 'georgette',
+      parentId: 'l1',
+      level: 2,
+      nameBn: 'জর্জেট',
+      nameEn: 'Georgette',
+      descriptionBn: '',
+      descriptionEn: '',
+      imageUrl: '',
+      sortOrder: 3,
+      isActive: true,
+    },
+  ];
+  const ids = getDescendantCategoryIds(tree, 'root');
+  assert.deepEqual(ids.sort(), ['l1', 'l2', 'root']);
+});
+
+test('Default seed enforces 3 core departments, nested subcategories, and strict Shade 1 & Shade 2 cosmetics', () => {
+  const coreCats = DEFAULT_CATEGORIES.filter((c) => !c.parentId);
+  assert.deepEqual(
+    coreCats.map((c) => c.nameEn),
+    ['Three Piece Collection', 'Shoes Collection', 'Cosmetics Collection']
+  );
+
+  const cosmetics = DEFAULT_PRODUCTS.filter((p) => p.categoryId === 'cat-cosmetics');
+  assert.ok(cosmetics.length >= 2);
+  for (const item of cosmetics) {
+    assert.deepEqual(
+      item.variants.map((v) => v.labelEn),
+      ['Shade 1', 'Shade 2']
+    );
+  }
 });
 
 test('getTotalProductStock sums positive variant stock counts', () => {

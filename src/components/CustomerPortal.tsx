@@ -1,39 +1,59 @@
-import { useState, type FormEvent } from 'react';
-import { LogOut, Package, Save, User } from 'lucide-react';
-import { formatBDT, type CustomerPublic, type Language, type Order } from '../lib/commerce';
+import { useEffect, useState, type FormEvent } from 'react';
+import { Heart, LogOut, Package, Save, ShieldCheck, User as UserIcon } from 'lucide-react';
+import {
+  formatBDT,
+  resolveColorHex,
+  type CustomerPublic,
+  type Language,
+  type Order,
+  type Product,
+} from '../lib/commerce';
+import {
+  signInWithSupabaseEmailPassword,
+  signInWithSupabaseGoogle,
+  signUpWithSupabaseEmailPassword,
+  type AppAuthUser,
+} from '../lib/supabaseClient';
+import { isLocalMockModeEnabled, updateCustomerProfile } from '../lib/supabaseService';
 import { t } from '../lib/i18n';
+// TODO: REMOVE BEFORE PRODUCTION
+import { setMockSessionRole } from '../lib/mockStore';
 import { SectionReveal } from './MotionPrimitives';
+import { OrderStatusTimeline } from './OrderStatusTimeline';
+import { MediaImage } from './MediaImage';
 
 interface CustomerPortalProps {
   lang: Language;
   customer: CustomerPublic | null;
-  customerToken: string | null;
+  authUser: AppAuthUser | null;
   customerOrders: Order[];
-  onAuthSuccess: (token: string, customer: CustomerPublic, orders: Order[]) => void;
+  wishlistProducts?: Product[];
+  onOpenProduct?: (product: Product) => void;
+  onToggleWishlist?: (productId: string) => void;
   onProfileUpdated: (customer: CustomerPublic) => void;
-  onLogout: () => void;
+  onLogout: () => Promise<void> | void;
 }
 
 export function CustomerPortal({
   lang,
   customer,
-  customerToken,
+  authUser,
   customerOrders,
-  onAuthSuccess,
+  wishlistProducts = [],
+  onOpenProduct,
+  onToggleWishlist,
   onProfileUpdated,
   onLogout,
 }: CustomerPortalProps) {
-  const [mode, setMode] = useState<'login' | 'register'>('login');
-  const [name, setName] = useState('');
-  const [email, setEmail] = useState('');
-  const [phone, setPhone] = useState('');
-  const [address, setAddress] = useState('');
-  const [city, setCity] = useState('Dhaka');
-  const [password, setPassword] = useState('');
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(false);
 
-  // Profile editor state when signed in
+  const [emailMode, setEmailMode] = useState<'none' | 'login' | 'signup'>('none');
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authFullName, setAuthFullName] = useState('');
+
   const [editName, setEditName] = useState(customer?.name || '');
   const [editPhone, setEditPhone] = useState(customer?.phone || '');
   const [editCity, setEditCity] = useState(customer?.defaultCity || 'Dhaka');
@@ -41,39 +61,49 @@ export function CustomerPortal({
   const [profileNotice, setProfileNotice] = useState('');
   const [savingProfile, setSavingProfile] = useState(false);
 
-  async function handleSubmit(e: FormEvent) {
-    e.preventDefault();
+  useEffect(() => {
+    if (customer) {
+      setEditName(customer.name || '');
+      setEditPhone(customer.phone || '');
+      setEditCity(customer.defaultCity || 'Dhaka');
+      setEditAddress(customer.defaultAddress || '');
+    }
+  }, [customer]);
+
+  async function handleGoogleSignIn() {
     setError('');
+    setNotice('');
     setLoading(true);
     try {
-      const endpoint = mode === 'login' ? '/api/auth/login' : '/api/auth/register';
-      const body =
-        mode === 'login'
-          ? { email, password }
-          : { name, email, phone, password, defaultAddress: address, defaultCity: city };
+      await signInWithSupabaseGoogle('/account');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Google sign-in via Supabase failed.');
+    } finally {
+      setLoading(false);
+    }
+  }
 
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'FugluSPA',
-        },
-        body: JSON.stringify(body),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Authentication failed');
-
-      const meRes = await fetch('/api/auth/me', {
-        headers: { Authorization: `Bearer ${data.token}` },
-      });
-      const meData = meRes.ok ? await meRes.json() : { orders: [] };
-      setEditName(data.customer.name || '');
-      setEditPhone(data.customer.phone || '');
-      setEditCity(data.customer.defaultCity || 'Dhaka');
-      setEditAddress(data.customer.defaultAddress || '');
-      onAuthSuccess(data.token, data.customer, meData.orders || []);
+  async function handleEmailAuth(e: FormEvent) {
+    e.preventDefault();
+    setError('');
+    setNotice('');
+    setLoading(true);
+    try {
+      if (emailMode === 'signup') {
+        const res = await signUpWithSupabaseEmailPassword(authEmail, authPassword, authFullName);
+        if (res.needsEmailConfirmation) {
+          setNotice(
+            lang === 'bn'
+              ? 'আপনার ইমেইলে ভেরিফিকেশন লিংক পাঠানো হয়েছে। কনফার্ম করে লগইন করুন।'
+              : 'Confirmation link sent to your email. Please verify before signing in.'
+          );
+          setEmailMode('login');
+        }
+      } else {
+        await signInWithSupabaseEmailPassword(authEmail, authPassword);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication error');
+      setError(err instanceof Error ? err.message : 'Authentication failed.');
     } finally {
       setLoading(false);
     }
@@ -81,52 +111,57 @@ export function CustomerPortal({
 
   async function handleUpdateProfile(e: FormEvent) {
     e.preventDefault();
+    if (!authUser || !customer) return;
     setSavingProfile(true);
     setProfileNotice('');
     try {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'FugluSPA',
-      };
-      if (customerToken) headers.Authorization = `Bearer ${customerToken}`;
-      const res = await fetch('/api/auth/profile', {
-        method: 'PUT',
-        headers,
-        body: JSON.stringify({
-          name: editName,
-          phone: editPhone,
-          defaultCity: editCity,
-          defaultAddress: editAddress,
-        }),
+      await updateCustomerProfile(authUser.uid, {
+        name: editName || customer.name,
+        phone: editPhone,
+        defaultCity: editCity,
+        defaultAddress: editAddress,
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Update failed');
-      onProfileUpdated(data.customer);
-      setProfileNotice(lang === 'bn' ? 'প্রোফাইল তথ্য সংরক্ষিত হয়েছে।' : 'Profile details saved.');
+      onProfileUpdated({
+        ...customer,
+        name: editName || customer.name,
+        phone: editPhone,
+        defaultCity: editCity,
+        defaultAddress: editAddress,
+      });
+      setProfileNotice(lang === 'bn' ? 'প্রোফাইল তথ্য সংরক্ষিত হয়েছে।' : 'Profile details saved.');
     } catch (err) {
-      setProfileNotice(err instanceof Error ? err.message : 'Update error');
+      setProfileNotice(err instanceof Error ? err.message : 'Unable to save profile');
     } finally {
       setSavingProfile(false);
     }
   }
 
-  if (customer) {
+  if (customer && authUser) {
     return (
       <div className="max-w-5xl mx-auto px-6 py-14 space-y-10">
         <SectionReveal>
-          <div className="flex flex-wrap items-center justify-between gap-4 pb-6 border-b border-[#F4EFE6]/10">
+          <div className="flex flex-wrap items-center justify-between gap-4 pb-6 border-b border-[#11110F]/12">
             <div className="flex items-center gap-4">
-              <div className="w-12 h-12 rounded-full bg-[#CE8B73]/12 border border-[#CE8B73]/40 flex items-center justify-center text-[#CE8B73]">
-                <User className="w-5 h-5" />
-              </div>
+              {authUser.photoURL ? (
+                <img
+                  src={authUser.photoURL}
+                  alt={customer.name}
+                  referrerPolicy="no-referrer"
+                  className="w-12 h-12 rounded-full border border-[#C8A45D] object-cover"
+                />
+              ) : (
+                <div className="w-12 h-12 rounded-full bg-[#11110F] border border-[#C8A45D] flex items-center justify-center text-[#C8A45D]">
+                  <UserIcon className="w-5 h-5" />
+                </div>
+              )}
               <div>
-                <div className="text-[11px] uppercase tracking-[0.2em] text-[#CE8B73] font-sans-ui">
+                <div className="text-[11px] uppercase tracking-[0.2em] text-[#8F6E2C] font-sans-ui font-semibold">
                   {t(lang, 'customerPortal')}
                 </div>
-                <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[#F4EFE6]">
+                <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[#11110F]">
                   {customer.name}
                 </h1>
-                <p className="text-xs text-[#A9A297] font-mono-num mt-0.5">
+                <p className="text-xs text-[#5C574E] font-mono-num mt-0.5">
                   {customer.email} · {customer.phone || '—'}
                 </p>
               </div>
@@ -136,68 +171,66 @@ export function CustomerPortal({
               onClick={onLogout}
               className="atelier-btn-secondary px-4 py-2 text-xs flex items-center gap-2"
             >
-              <LogOut className="w-3.5 h-3.5 text-[#CE8B73]" />
+              <LogOut className="w-3.5 h-3.5 text-[#8F6E2C]" />
               <span>{t(lang, 'logout')}</span>
             </button>
           </div>
         </SectionReveal>
 
         {/* Profile Management */}
-        <SectionReveal delay={0.05}>
+        <SectionReveal delay={0.04}>
           <form
             onSubmit={handleUpdateProfile}
             className="atelier-panel p-6 sm:p-7 space-y-5 atelier-card-shadow"
           >
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#F4EFE6]/10 pb-3">
-              <h2 className="font-display text-xl font-semibold text-[#F4EFE6]">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#11110F]/10 pb-3">
+              <h2 className="font-display text-xl font-semibold text-[#11110F]">
                 {lang === 'bn' ? 'ডেলিভারি প্রোফাইল ও ঠিকানা' : 'Saved Delivery Profile'}
               </h2>
-              {profileNotice && <span className="text-xs text-[#CE8B73]">{profileNotice}</span>}
+              {profileNotice && <span className="text-xs text-[#8F6E2C] font-medium">{profileNotice}</span>}
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 text-sm">
               <div>
-                <label className="block text-xs text-[#A9A297] mb-1.5" htmlFor="prof-name">
+                <label className="block text-xs text-[#5C574E] mb-1.5" htmlFor="prof-name">
                   {t(lang, 'fullName')}
                 </label>
                 <input
                   id="prof-name"
-                  value={editName || customer.name}
+                  value={editName}
                   onChange={(e) => setEditName(e.target.value)}
                   className="atelier-input"
                 />
               </div>
               <div>
-                <label className="block text-xs text-[#A9A297] mb-1.5" htmlFor="prof-phone">
+                <label className="block text-xs text-[#5C574E] mb-1.5" htmlFor="prof-phone">
                   {t(lang, 'phone')}
                 </label>
                 <input
                   id="prof-phone"
                   value={editPhone}
-                  placeholder={customer.phone}
+                  placeholder="01XXXXXXXXX"
                   onChange={(e) => setEditPhone(e.target.value)}
                   className="atelier-input font-mono-num"
                 />
               </div>
               <div>
-                <label className="block text-xs text-[#A9A297] mb-1.5" htmlFor="prof-city">
+                <label className="block text-xs text-[#5C574E] mb-1.5" htmlFor="prof-city">
                   {t(lang, 'city')}
                 </label>
                 <input
                   id="prof-city"
                   value={editCity}
-                  placeholder={customer.defaultCity}
                   onChange={(e) => setEditCity(e.target.value)}
                   className="atelier-input"
                 />
               </div>
               <div>
-                <label className="block text-xs text-[#A9A297] mb-1.5" htmlFor="prof-addr">
+                <label className="block text-xs text-[#5C574E] mb-1.5" htmlFor="prof-addr">
                   {t(lang, 'address')}
                 </label>
                 <input
                   id="prof-addr"
                   value={editAddress}
-                  placeholder={customer.defaultAddress}
                   onChange={(e) => setEditAddress(e.target.value)}
                   className="atelier-input"
                 />
@@ -216,20 +249,76 @@ export function CustomerPortal({
           </form>
         </SectionReveal>
 
+        {/* Synced Wishlist Section */}
+        {wishlistProducts.length > 0 && (
+          <SectionReveal delay={0.07}>
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="font-display text-2xl font-semibold text-[#11110F] flex items-center gap-2.5">
+                  <Heart className="w-5 h-5 text-[#8F6E2C]" />
+                  <span>{t(lang, 'wishlistTitle')}</span>
+                </h2>
+                <span className="font-mono-num text-xs text-[#5C574E]">
+                  {wishlistProducts.length}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                {wishlistProducts.map((item) => (
+                  <div
+                    key={item.id}
+                    className="atelier-panel p-4 flex gap-3.5 items-center justify-between"
+                  >
+                    <div
+                      className="flex gap-3 items-center min-w-0 cursor-pointer"
+                      onClick={() => onOpenProduct?.(item)}
+                    >
+                      <MediaImage
+                        src={item.images[0]}
+                        alt={lang === 'bn' ? item.titleBn : item.titleEn}
+                        aspectClass="w-16 h-20 rounded-lg shrink-0"
+                        surface="ivory"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium text-[#11110F] truncate">
+                          {lang === 'bn' ? item.titleBn : item.titleEn}
+                        </div>
+                        <div className="font-mono-num text-xs font-semibold text-[#8F6E2C] mt-1">
+                          {formatBDT(item.priceBDT, lang)}
+                        </div>
+                      </div>
+                    </div>
+                    {onToggleWishlist && (
+                      <button
+                        type="button"
+                        onClick={() => onToggleWishlist(item.id)}
+                        aria-label={t(lang, 'removeFromWishlist')}
+                        className="text-xs text-[#5C574E] hover:text-red-600 px-2 py-1 shrink-0"
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </SectionReveal>
+        )}
+
+        {/* Order History with Visual Timeline */}
         <SectionReveal delay={0.1}>
           <div className="space-y-4">
             <div className="flex items-center justify-between">
-              <h2 className="font-display text-2xl font-semibold text-[#F4EFE6] flex items-center gap-2.5">
-                <Package className="w-5 h-5 text-[#CE8B73]" />
+              <h2 className="font-display text-2xl font-semibold text-[#11110F] flex items-center gap-2.5">
+                <Package className="w-5 h-5 text-[#8F6E2C]" />
                 <span>{t(lang, 'trackOrders')}</span>
               </h2>
-              <span className="font-mono-num text-xs text-[#A9A297]">
+              <span className="font-mono-num text-xs text-[#5C574E]">
                 {customerOrders.length} {lang === 'bn' ? 'অর্ডার' : 'orders'}
               </span>
             </div>
 
             {customerOrders.length === 0 ? (
-              <div className="p-10 atelier-panel text-center text-sm text-[#A9A297]">
+              <div className="p-10 atelier-panel text-center text-sm text-[#5C574E]">
                 {lang === 'bn'
                   ? 'আপনার অ্যাকাউন্টে এখনো কোনো অর্ডার নেই।'
                   : 'No orders placed under this customer account yet.'}
@@ -239,32 +328,52 @@ export function CustomerPortal({
                 {customerOrders.map((ord) => (
                   <div
                     key={ord.id}
-                    className="atelier-panel p-5 sm:p-6 space-y-3.5 hover:border-[#CE8B73]/35 transition-colors"
+                    className="atelier-panel p-5 sm:p-6 space-y-4 hover:border-[#C8A45D] transition-colors"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
-                      <div className="font-mono-num text-base font-semibold text-[#CE8B73]">
+                      <div className="font-mono-num text-base font-semibold text-[#11110F]">
                         {ord.orderNumber}
                       </div>
-                      <div className="text-xs text-[#A9A297] flex items-center gap-2">
+                      <div className="text-xs text-[#5C574E] flex items-center gap-2">
                         <span className="font-mono-num">
                           {new Date(ord.createdAt).toLocaleDateString()}
                         </span>
                         <span aria-hidden="true">·</span>
-                        <span className="uppercase tracking-wider text-[#F4EFE6] border border-[#F4EFE6]/15 px-2.5 py-0.5 rounded bg-[#0B1211]">
+                        <span className="uppercase tracking-wider text-[#11110F] border border-[#11110F]/15 px-2.5 py-0.5 rounded bg-[#F3EEE3]">
                           {ord.status}
                         </span>
                       </div>
                     </div>
-                    <div className="text-xs text-[#A9A297] leading-relaxed">
-                      {ord.items
-                        .map((i) => `${lang === 'bn' ? i.titleBn : i.titleEn} × ${i.quantity}`)
-                        .join(', ')}
+
+                    <OrderStatusTimeline status={ord.status} lang={lang} surface="ivory" />
+
+                    <div className="space-y-1.5 text-xs text-[#5C574E]">
+                      {ord.items.map((it, idx) => (
+                        <div key={idx} className="flex flex-wrap items-center gap-2 leading-relaxed">
+                          <span className="text-[#11110F] font-medium">
+                            {lang === 'bn' ? it.titleBn : it.titleEn}
+                          </span>
+                          <span>({it.variantLabel})</span>
+                          {it.color && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#F3EEE3] border border-[#11110F]/10 text-[#11110F]">
+                              <span
+                                className="w-2.5 h-2.5 rounded-full border border-[#11110F]/20 inline-block"
+                                style={{
+                                  backgroundColor: it.colorHex || resolveColorHex(it.color),
+                                }}
+                              />
+                              <span>{lang === 'bn' && it.colorBn ? it.colorBn : it.color}</span>
+                            </span>
+                          )}
+                          <span className="font-mono-num">× {it.quantity}</span>
+                        </div>
+                      ))}
                     </div>
-                    <div className="flex items-center justify-between pt-3 border-t border-[#F4EFE6]/10 text-sm">
-                      <span className="text-xs text-[#A9A297] uppercase font-mono-num">
+                    <div className="flex items-center justify-between pt-3 border-t border-[#11110F]/10 text-sm">
+                      <span className="text-xs text-[#5C574E] uppercase font-mono-num">
                         {ord.paymentMethod} ({ord.paymentVerificationStatus || 'pending'})
                       </span>
-                      <span className="font-mono-num text-base font-semibold text-[#F4EFE6]">
+                      <span className="font-mono-num text-base font-semibold text-[#11110F]">
                         {formatBDT(ord.totalBDT, lang)}
                       </span>
                     </div>
@@ -281,152 +390,131 @@ export function CustomerPortal({
   return (
     <div className="max-w-md mx-auto px-6 py-16">
       <SectionReveal>
-        <div className="atelier-panel atelier-surface-glow p-7 sm:p-8 space-y-6 atelier-card-shadow">
+        <div className="atelier-panel p-7 sm:p-8 space-y-6 atelier-card-shadow">
           <div className="space-y-1.5">
-            <div className="text-[11px] uppercase tracking-[0.2em] text-[#CE8B73] font-sans-ui">
+            <div className="text-[11px] uppercase tracking-[0.2em] text-[#8F6E2C] font-sans-ui font-semibold">
               {t(lang, 'customerPortal')}
             </div>
-            <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[#F4EFE6]">
-              {mode === 'login' ? t(lang, 'customerLogin') : t(lang, 'customerRegister')}
+            <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[#11110F]">
+              {t(lang, 'customerLogin')}
             </h1>
-            <p className="text-xs text-[#A9A297] leading-relaxed">
+            <p className="text-xs text-[#5C574E] leading-relaxed">
               {lang === 'bn'
-                ? 'এটি সাধারণ ক্রেতাদের আলাদা লগইন পোর্টাল। অর্ডার ট্র্যাক ও ইনভয়েস দেখুন।'
-                : 'Dedicated shopper portal to track orders and manage delivery preferences.'}
+                ? 'ক্রেতাদের অর্ডার ইতিহাস, উইশলিস্ট, ডেলিভারি ঠিকানা এবং দ্রুত চেকআউটের জন্য Google বা ইমেইল দিয়ে সাইন-ইন করুন।'
+                : 'Sign in with Google or email via Supabase Auth to sync wishlist items, saved delivery details, and order history.'}
             </p>
           </div>
 
-          <div className="grid grid-cols-2 p-1 rounded-lg bg-[#0B1211] border border-[#F4EFE6]/10 text-xs">
-            <button
-              type="button"
-              onClick={() => {
-                setMode('login');
-                setError('');
-              }}
-              className={`py-2.5 rounded-md font-medium transition-colors ${
-                mode === 'login'
-                  ? 'bg-[#CE8B73] text-[#0B1211] font-semibold'
-                  : 'text-[#A9A297] hover:text-[#F4EFE6]'
-              }`}
-            >
-              {t(lang, 'customerLogin')}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMode('register');
-                setError('');
-              }}
-              className={`py-2.5 rounded-md font-medium transition-colors ${
-                mode === 'register'
-                  ? 'bg-[#CE8B73] text-[#0B1211] font-semibold'
-                  : 'text-[#A9A297] hover:text-[#F4EFE6]'
-              }`}
-            >
-              {t(lang, 'customerRegister')}
-            </button>
-          </div>
-
           {error && (
-            <div className="p-3 rounded-lg bg-red-950/50 border border-red-400/30 text-xs text-red-200">
+            <div className="p-3 rounded-lg bg-red-50 border border-red-300 text-xs text-red-800">
               {error}
             </div>
           )}
+          {notice && (
+            <div className="p-3 rounded-lg bg-[#C8A45D]/15 border border-[#C8A45D]/45 text-xs text-[#11110F]">
+              {notice}
+            </div>
+          )}
 
-          <form onSubmit={handleSubmit} className="space-y-4">
-            {mode === 'register' && (
-              <>
-                <div>
-                  <label className="block text-xs text-[#A9A297] mb-1.5" htmlFor="cust-name">
-                    {t(lang, 'fullName')}
-                  </label>
-                  <input
-                    id="cust-name"
-                    required
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    className="atelier-input"
-                  />
-                </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1.5" htmlFor="cust-phone">
-                      {t(lang, 'phone')}
-                    </label>
-                    <input
-                      id="cust-phone"
-                      value={phone}
-                      onChange={(e) => setPhone(e.target.value)}
-                      className="atelier-input font-mono-num"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#A9A297] mb-1.5" htmlFor="cust-city">
-                      {t(lang, 'city')}
-                    </label>
-                    <input
-                      id="cust-city"
-                      value={city}
-                      onChange={(e) => setCity(e.target.value)}
-                      className="atelier-input"
-                    />
-                  </div>
-                </div>
-                <div>
-                  <label className="block text-xs text-[#A9A297] mb-1.5" htmlFor="cust-addr">
-                    {t(lang, 'address')}
-                  </label>
-                  <input
-                    id="cust-addr"
-                    value={address}
-                    onChange={(e) => setAddress(e.target.value)}
-                    className="atelier-input"
-                  />
-                </div>
-              </>
-            )}
+          <button
+            type="button"
+            disabled={loading}
+            onClick={handleGoogleSignIn}
+            className="atelier-btn-primary w-full py-3.5 px-5 text-sm flex items-center justify-center gap-2.5 disabled:opacity-50"
+          >
+            <ShieldCheck className="w-4 h-4" />
+            <span>
+              {loading
+                ? '...'
+                : lang === 'bn'
+                  ? 'Google দিয়ে সাইন-ইন / রেজিস্টার করুন'
+                  : 'Continue with Google'}
+            </span>
+          </button>
 
-            <div>
-              <label className="block text-xs text-[#A9A297] mb-1.5" htmlFor="cust-email">
-                Email
-              </label>
+          {emailMode === 'none' ? (
+            <button
+              type="button"
+              onClick={() => setEmailMode('login')}
+              className="w-full text-center text-xs text-[#5C574E] hover:text-[#11110F] underline transition-colors"
+            >
+              {lang === 'bn' ? 'অথবা ইমেইল ও পাসওয়ার্ড দিয়ে লগইন করুন' : 'Or sign in with Email & Password'}
+            </button>
+          ) : (
+            <form
+              onSubmit={handleEmailAuth}
+              className="p-4 rounded-xl bg-[#F3EEE3] border border-[#11110F]/12 space-y-3 text-xs"
+            >
+              <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-[#8F6E2C] font-semibold">
+                <span>{emailMode === 'signup' ? 'Create Account' : 'Email Sign-In'}</span>
+                <button
+                  type="button"
+                  onClick={() => setEmailMode(emailMode === 'signup' ? 'login' : 'signup')}
+                  className="text-[#5C574E] hover:text-[#11110F] underline normal-case"
+                >
+                  {emailMode === 'signup' ? 'Switch to Sign-In' : 'New client? Register'}
+                </button>
+              </div>
+              {emailMode === 'signup' && (
+                <input
+                  required
+                  placeholder={t(lang, 'fullName')}
+                  value={authFullName}
+                  onChange={(e) => setAuthFullName(e.target.value)}
+                  className="atelier-input py-2"
+                />
+              )}
               <input
-                id="cust-email"
                 type="email"
                 required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="atelier-input"
+                placeholder="Email"
+                value={authEmail}
+                onChange={(e) => setAuthEmail(e.target.value)}
+                className="atelier-input py-2"
               />
-            </div>
-
-            <div>
-              <label className="block text-xs text-[#A9A297] mb-1.5" htmlFor="cust-pass">
-                Password
-              </label>
               <input
-                id="cust-pass"
                 type="password"
                 required
                 minLength={6}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="atelier-input"
+                placeholder="Password"
+                value={authPassword}
+                onChange={(e) => setAuthPassword(e.target.value)}
+                className="atelier-input py-2"
               />
-            </div>
+              <button
+                type="submit"
+                disabled={loading}
+                className="atelier-btn-secondary w-full py-2.5 text-xs"
+              >
+                {emailMode === 'signup' ? 'Create Supabase Account' : 'Sign In'}
+              </button>
+            </form>
+          )}
 
+          {/* TODO: REMOVE BEFORE PRODUCTION — Local Test Mode Customer Sign-In */}
+          {isLocalMockModeEnabled() && (
             <button
-              type="submit"
-              disabled={loading}
-              className="atelier-btn-primary w-full py-3 text-sm disabled:opacity-50"
+              type="button"
+              onClick={() => {
+                setError('');
+                setMockSessionRole('customer');
+              }}
+              className="atelier-btn-primary w-full py-3.5 px-4 text-xs flex items-center justify-center gap-2 bg-[#1B2A4A] text-[#F3EEE3] hover:bg-[#1B2A4A]/90 border border-[#C8A45D]/40"
             >
-              {loading
-                ? '...'
-                : mode === 'login'
-                  ? t(lang, 'customerLogin')
-                  : t(lang, 'customerRegister')}
+              <UserIcon className="w-4 h-4 text-[#C8A45D]" />
+              <span>
+                {lang === 'bn'
+                  ? '🚀 গেস্ট / ডেমো ক্রেতা মোড (পাসওয়ার্ড প্রয়োজন নেই)'
+                  : '🚀 Enter Guest / Demo Customer Mode (No Password Needed)'}
+              </span>
             </button>
-          </form>
+          )}
+
+          <div className="p-3.5 rounded-lg bg-[#F3EEE3] border border-[#11110F]/10 text-[11px] text-[#5C574E] leading-relaxed">
+            {lang === 'bn'
+              ? 'গেস্ট চেকআউটও সচল আছে — অ্যাকাউন্ট ছাড়াই যেকোনো পণ্য সরাসরি অর্ডার করা যাবে।'
+              : 'Guest checkout is always open — you can also place Cash on Delivery orders without signing in.'}
+          </div>
         </div>
       </SectionReveal>
     </div>

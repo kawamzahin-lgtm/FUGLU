@@ -1,0 +1,22 @@
+name = "fuglu-collection-worker"
+main = "workers/index.ts"
+compatibility_date = "2026-06-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+ENVIRONMENT = "production"
+ENABLE_MOCK_FALLBACK = "false"
+GEMINI_MODEL = "gemini-4-hydrogen"
+
+# Production secrets (configure via `wrangler secret put <NAME>`):
+# - GEMINI_API_KEY
+# - SUPABASE_URL
+# - SUPABASE_ANON_KEY
+# - SUPABASE_SERVICE_ROLE_KEY
+# - META_PIXEL_ID
+# - META_CAPI_ACCESS_TOKEN
+# - META_TEST_EVENT_CODE
+# - ALLOWED_ORIGINS
+# - TURNSTILE_SECRET_KEY (REQUIRED in production for /api/orders/place & /api/support/ticket)
+# Optional non-production preview var (ignored in production):
+# - APPROVED_PREVIEW_HOSTS
