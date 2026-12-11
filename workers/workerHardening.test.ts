@@ -129,6 +129,9 @@ function makeProdEnv(): WorkerEnv {
     SUPABASE_SERVICE_ROLE_KEY: 'service-role-key',
     ALLOWED_ORIGINS: 'https://fuglucollection.com',
     TURNSTILE_SECRET_KEY: 'test-turnstile-secret',
+    RATE_LIMITER: {
+      limit: async () => ({ success: true }),
+    },
   };
 }
 

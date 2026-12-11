@@ -10,6 +10,7 @@ import { detectImageSignatureAndDimensions } from './mediaPipeline';
 import { resetMetaCapiPurchaseDedupeForTest } from './metaCapi';
 import { buildOrderInvoicePdfBytes } from './pdfInvoice';
 import {
+  CF_RATE_LIMITER_BASE_THRESHOLD,
   checkDistributedRateLimit,
   rateLimitExceededResponse,
   resetInMemoryRateLimitsForTest,
@@ -35,6 +36,9 @@ function makeEnv(overrides?: Partial<WorkerEnv>): WorkerEnv {
     META_CAPI_ACCESS_TOKEN: 'meta-capi-secret',
     RESEND_API_KEY: 're_test_key',
     EMAIL_FROM: 'orders@fuglucollection.com',
+    RATE_LIMITER: {
+      limit: async () => ({ success: true }),
+    },
     ...overrides,
   };
 }
@@ -76,242 +80,917 @@ function sampleOrder(overrides?: Partial<Order>): Order {
   };
 }
 
-test('distributed rate limiter enforces limits and emits standard Retry-After headers', async () => {
-  resetInMemoryRateLimitsForTest();
-  const env = makeEnv();
+test('rate limiter: native Cloudflare binding allows and rejects correctly with standard headers', async () => {
+  const allowedEnv = makeEnv({
+    RATE_LIMITER: {
+      limit: async (opts) => {
+        assert.equal(typeof opts.key, 'string');
+        return { success: true };
+      },
+    },
+  });
 
-  for (let i = 0; i < 3; i += 1) {
-    const decision = await checkDistributedRateLimit({
-      ip: '203.0.113.10',
-      bucket: 'test_checkout',
-      max: 3,
-      windowSeconds: 60,
-      env,
-    });
-    assert.equal(decision.allowed, true);
-  }
-
-  const blocked = await checkDistributedRateLimit({
+  const allowedDecision = await checkDistributedRateLimit({
     ip: '203.0.113.10',
-    bucket: 'test_checkout',
-    max: 3,
+    bucket: 'orders-place',
+    max: 15,
+    windowSeconds: 60,
+    env: allowedEnv,
+  });
+  assert.equal(allowedDecision.allowed, true);
+  assert.equal(allowedDecision.source, 'cf_binding');
+  assert.equal(allowedDecision.limit, 15);
+  assert.equal(allowedDecision.remaining, 14);
+
+  const blockedEnv = makeEnv({
+    RATE_LIMITER: {
+      limit: async () => ({ success: false }),
+    },
+  });
+
+  const blockedDecision = await checkDistributedRateLimit({
+    ip: '203.0.113.10',
+    bucket: 'orders-place',
+    max: 15,
+    windowSeconds: 60,
+    env: blockedEnv,
+  });
+  assert.equal(blockedDecision.allowed, false);
+  assert.equal(blockedDecision.source, 'cf_binding');
+  assert.equal(blockedDecision.remaining, 0);
+  assert.equal(blockedDecision.retryAfterSeconds, 60);
+
+  const res = rateLimitExceededResponse(blockedDecision, 'Too many order attempts');
+  assert.equal(res.status, 429);
+  assert.equal(res.headers.get('Retry-After'), '60');
+  assert.equal(res.headers.get('X-RateLimit-Limit'), '15');
+  assert.equal(res.headers.get('X-RateLimit-Remaining'), '0');
+});
+
+test('rate limiter: preserves isolated route counters and applies weighted delta for 120-unit binding', async () => {
+  const calls: Array<{ key: string; delta?: number }> = [];
+  const env = makeEnv({
+    RATE_LIMITER: {
+      limit: async (opts) => {
+        calls.push(opts);
+        return { success: true };
+      },
+    },
+  });
+
+  // Test 1: orders-place (route limit = 15) -> delta = Math.ceil(120 / 15) = 8
+  await checkDistributedRateLimit({
+    ip: '198.51.100.22',
+    bucket: 'orders-place',
+    max: 15,
     windowSeconds: 60,
     env,
   });
+
+  // Test 2: orders-track (route limit = 30) -> delta = Math.ceil(120 / 30) = 4
+  await checkDistributedRateLimit({
+    ip: '198.51.100.22',
+    bucket: 'orders-track',
+    max: 30,
+    windowSeconds: 60,
+    env,
+  });
+
+  // Test 3: support-ticket (route limit = 10) -> delta = Math.ceil(120 / 10) = 12
+  await checkDistributedRateLimit({
+    ip: '198.51.100.22',
+    bucket: 'support-ticket',
+    max: 10,
+    windowSeconds: 60,
+    env,
+  });
+
+  // Test 4: analytics-track (route limit = 120) -> delta = Math.ceil(120 / 120) = 1
+  await checkDistributedRateLimit({
+    ip: '198.51.100.22',
+    bucket: 'analytics-track',
+    max: 120,
+    windowSeconds: 60,
+    env,
+  });
+
+  assert.equal(calls.length, 4);
+  assert.equal(calls[0].key, 'orders-place:198.51.100.22');
+  assert.equal(calls[0].delta, 8);
+
+  assert.equal(calls[1].key, 'orders-track:198.51.100.22');
+  assert.equal(calls[1].delta, 4);
+
+  assert.equal(calls[2].key, 'support-ticket:198.51.100.22');
+  assert.equal(calls[2].delta, 12);
+
+  assert.equal(calls[3].key, 'analytics-track:198.51.100.22');
+  assert.equal(calls[3].delta, 1);
+
+  // Counter isolation test: simulated binding where bucket 'orders-place' hits limit (120 units),
+  // but 'orders-track' has an isolated key and continues to be allowed
+  const state = new Map<string, number>();
+  const isolationEnv = makeEnv({
+    RATE_LIMITER: {
+      limit: async ({ key, delta = 1 }) => {
+        const cur = state.get(key) || 0;
+        if (cur + delta > CF_RATE_LIMITER_BASE_THRESHOLD) {
+          return { success: false };
+        }
+        state.set(key, cur + delta);
+        return { success: true };
+      },
+    },
+  });
+
+  // Exhaust orders-place: 15 calls * 8 delta = 120 units
+  for (let i = 0; i < 15; i += 1) {
+    const d = await checkDistributedRateLimit({
+      ip: '203.0.113.99',
+      bucket: 'orders-place',
+      max: 15,
+      windowSeconds: 60,
+      env: isolationEnv,
+    });
+    assert.equal(d.allowed, true);
+  }
+  // 16th call to orders-place must exceed
+  const placeBlocked = await checkDistributedRateLimit({
+    ip: '203.0.113.99',
+    bucket: 'orders-place',
+    max: 15,
+    windowSeconds: 60,
+    env: isolationEnv,
+  });
+  assert.equal(placeBlocked.allowed, false);
+
+  // Different bucket 'orders-track' for the SAME IP must NOT be blocked (isolated counters)
+  const trackAllowed = await checkDistributedRateLimit({
+    ip: '203.0.113.99',
+    bucket: 'orders-track',
+    max: 30,
+    windowSeconds: 60,
+    env: isolationEnv,
+  });
+  assert.equal(trackAllowed.allowed, true);
+});
+
+test('rate limiter: production missing binding fails closed with HTTP 503 and Retry-After', async () => {
+  const prodEnvNoBinding = makeEnv({
+    ENVIRONMENT: 'production',
+    RATE_LIMITER: undefined,
+  });
+
+  const decision = await checkDistributedRateLimit({
+    ip: '203.0.113.20',
+    bucket: 'orders-place',
+    max: 15,
+    windowSeconds: 60,
+    env: prodEnvNoBinding,
+  });
+
+  assert.equal(decision.allowed, false);
+  assert.equal(decision.source, 'unavailable');
+  assert.equal(decision.unavailable, true);
+  assert.equal(decision.retryAfterSeconds, 60);
+
+  const res = rateLimitExceededResponse(decision, 'Too many requests');
+  assert.equal(res.status, 503);
+  assert.equal(res.headers.get('Retry-After'), '60');
+  const body = (await res.json()) as { error: string; retryAfterSeconds: number };
+  assert.ok(body.error.includes('temporarily unavailable'));
+});
+
+test('rate limiter: production binding exception fails closed with HTTP 503 and Retry-After', async () => {
+  const prodEnvThrowingBinding = makeEnv({
+    ENVIRONMENT: 'production',
+    RATE_LIMITER: {
+      limit: async () => {
+        throw new Error('Cloudflare internal edge rate limiter timeout');
+      },
+    },
+  });
+
+  const decision = await checkDistributedRateLimit({
+    ip: '203.0.113.21',
+    bucket: 'orders-place',
+    max: 15,
+    windowSeconds: 60,
+    env: prodEnvThrowingBinding,
+  });
+
+  assert.equal(decision.allowed, false);
+  assert.equal(decision.source, 'unavailable');
+  assert.equal(decision.unavailable, true);
+  assert.equal(decision.retryAfterSeconds, 60);
+
+  const res = rateLimitExceededResponse(decision, 'Too many requests');
+  assert.equal(res.status, 503);
+  assert.equal(res.headers.get('Retry-After'), '60');
+  const body = (await res.json()) as { error: string; retryAfterSeconds: number };
+  assert.ok(body.error.includes('temporarily unavailable'));
+});
+
+test('rate limiter: development and test mode uses bounded memory fallback and returns 429 when exceeded', async () => {
+  resetInMemoryRateLimitsForTest();
+  const devEnv = makeEnv({
+    ENVIRONMENT: 'development',
+    RATE_LIMITER: undefined,
+  });
+
+  for (let i = 0; i < 3; i += 1) {
+    const decision = await checkDistributedRateLimit({
+      ip: '203.0.113.30',
+      bucket: 'test_dev_bucket',
+      max: 3,
+      windowSeconds: 60,
+      env: devEnv,
+    });
+    assert.equal(decision.allowed, true);
+    assert.equal(decision.source, 'memory');
+  }
+
+  const blocked = await checkDistributedRateLimit({
+    ip: '203.0.113.30',
+    bucket: 'test_dev_bucket',
+    max: 3,
+    windowSeconds: 60,
+    env: devEnv,
+  });
   assert.equal(blocked.allowed, false);
+  assert.equal(blocked.source, 'memory');
   assert.equal(blocked.remaining, 0);
   assert.ok(blocked.retryAfterSeconds >= 1);
 
-  const res = rateLimitExceededResponse(blocked, 'Too many attempts');
+  const res = rateLimitExceededResponse(blocked, 'Too many test requests');
   assert.equal(res.status, 429);
   assert.equal(res.headers.get('X-RateLimit-Limit'), '3');
   assert.equal(res.headers.get('X-RateLimit-Remaining'), '0');
   assert.ok(Number(res.headers.get('Retry-After')) >= 1);
-
-  // Uses Cloudflare binding when provided
-  const boundDecision = await checkDistributedRateLimit({
-    ip: '203.0.113.11',
-    bucket: 'test_cf_binding',
-    max: 5,
-    windowSeconds: 60,
-    env: {
-      ...env,
-      RATE_LIMITER: {
-        limit: async () => ({ success: false }),
-      },
-    },
-  });
-  assert.equal(boundDecision.source, 'cf_binding');
-  assert.equal(boundDecision.allowed, false);
 });
 
-test('SSLCommerz initiates session, validates amount & currency server-side, and rejects amount mismatch', async () => {
+test('SSLCommerz hardening: session creation requires transaction persistence and fails closed on error', async () => {
   const originalFetch = globalThis.fetch;
-  resetMetaCapiPurchaseDedupeForTest();
-
-  const orderRow: Record<string, unknown> = {
-    id: 'ord-ssl-1',
-    order_number: 'FC-2026-77101',
-    invoice_number: 'INV-FC-2026-77101',
-    customer_uid: null,
-    customer_name: 'Nusrat Jahan',
-    customer_phone: '01755667788',
-    customer_email: 'nusrat@example.com',
-    address: 'Gulshan 1',
-    city: 'Dhaka',
-    shipping_zone: 'dhaka',
-    items: [
-      {
-        productId: 'prod-1',
-        variantId: 'v1',
-        titleEn: 'Emerald Velvet Three Piece',
-        titleBn: 'থ্রি পিস',
-        variantLabel: 'M',
-        sku: 'FC-101',
-        unitPriceBDT: 4850,
-        quantity: 1,
-      },
-    ],
-    subtotal_bdt: 4850,
-    discount_bdt: 0,
-    delivery_fee_bdt: 70,
-    total_bdt: 4920,
-    payment_method: 'card',
-    payment_verification_status: 'awaiting_gateway',
-    status: 'pending',
-    capi_purchase_sent_at: null,
-    created_at: '2026-12-10T10:00:00.000Z',
-  };
-
-  let txRow: Record<string, unknown> | null = null;
-  let capiDispatchCount = 0;
-  let validationMode: 'valid' | 'tampered_amount' | 'wrong_currency' = 'valid';
-
-  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    const u = new URL(urlStr);
-
-    if (u.hostname === 'sandbox.sslcommerz.com' && u.pathname === '/gwprocess/v4/api.php') {
-      return Response.json({
-        status: 'SUCCESS',
-        GatewayPageURL: 'https://sandbox.sslcommerz.com/EasyCheckOut/session123',
-        sessionkey: 'sess_abc_123',
-      });
-    }
-
-    if (u.hostname === 'sandbox.sslcommerz.com' && u.pathname === '/validator/api/validationserverAPI.php') {
-      return Response.json({
-        status: 'VALIDATED',
-        tran_id: txRow?.tran_id || 'FC-2026-77101-TX',
-        val_id: 'VAL123456',
-        bank_tran_id: 'BANK999',
-        currency_type: validationMode === 'wrong_currency' ? 'USD' : 'BDT',
-        amount: validationMode === 'tampered_amount' ? '10.00' : '4920.00',
-      });
-    }
-
-    if (u.hostname === 'graph.facebook.com') {
-      capiDispatchCount += 1;
-      return Response.json({ events_received: 1 });
-    }
-
-    if (u.hostname === 'api.resend.com') {
-      return Response.json({ id: 'email_msg_123' });
-    }
-
-    if (u.pathname === '/rest/v1/payment_transactions') {
-      if ((init?.method || 'GET').toUpperCase() === 'POST') {
-        txRow = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
-        return Response.json(txRow, { status: 201 });
-      }
-      if ((init?.method || 'GET').toUpperCase() === 'PATCH') {
-        const patch = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
-        if (txRow) Object.assign(txRow, patch);
-        return Response.json([txRow]);
-      }
-      return Response.json(txRow ? [txRow] : []);
-    }
-
-    if (u.pathname === '/rest/v1/orders') {
-      if ((init?.method || 'GET').toUpperCase() === 'PATCH') {
-        const patch = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
-        Object.assign(orderRow, patch);
-        return Response.json([orderRow]);
-      }
-      return Response.json([orderRow]);
-    }
-
-    if (u.pathname === '/rest/v1/email_logs') {
-      return Response.json({}, { status: 201 });
-    }
-
-    return Response.json({ error: `Unexpected URL: ${urlStr}` }, { status: 500 });
-  }) as typeof fetch;
-
   try {
     const env = makeEnv();
     const ord = sampleOrder({
-      id: 'ord-ssl-1',
-      orderNumber: 'FC-2026-77101',
+      id: 'ord-ssl-init-1',
+      orderNumber: 'FC-2026-88001',
       totalBDT: 4920,
     });
 
-    const session = await initiateSslCommerzSession({
+    let failTxPersist = false;
+    let failOrderLink = false;
+    let persistedTx: Record<string, unknown> | null = null;
+    let updatedOrder: Record<string, unknown> | null = null;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const u = new URL(urlStr);
+
+      if (u.hostname === 'sandbox.sslcommerz.com' && u.pathname === '/gwprocess/v4/api.php') {
+        return Response.json({
+          status: 'SUCCESS',
+          GatewayPageURL: 'https://sandbox.sslcommerz.com/EasyCheckOut/sessionABC',
+          sessionkey: 'sess_init_test',
+        });
+      }
+
+      if (u.pathname === '/rest/v1/payment_transactions') {
+        if (failTxPersist) {
+          return new Response('Database write error: disk full', { status: 500 });
+        }
+        persistedTx = JSON.parse(String(init?.body || '{}'));
+        return Response.json(persistedTx, { status: 201 });
+      }
+
+      if (u.pathname === '/rest/v1/orders') {
+        if (failOrderLink) {
+          return new Response('Database write error: lock timeout', { status: 500 });
+        }
+        updatedOrder = JSON.parse(String(init?.body || '{}'));
+        return Response.json([updatedOrder], { status: 200 });
+      }
+
+      return Response.json({ error: 'Not found' }, { status: 404 });
+    }) as typeof fetch;
+
+    // Test 1: Transaction persistence failure -> fail closed, no gateway URL returned
+    failTxPersist = true;
+    const resFailTx = await initiateSslCommerzSession({
       order: ord,
       appOrigin: 'https://fuglucollection.com',
       env,
     });
-    assert.equal(session.ok, true);
-    if (session.ok) {
-      assert.ok(session.gatewayUrl.includes('sandbox.sslcommerz.com'));
-      assert.ok(session.tranId.startsWith('FC-2026-77101-'));
+    assert.equal(resFailTx.ok, false);
+    if (!resFailTx.ok) {
+      assert.equal(resFailTx.status, 500);
+      assert.ok(resFailTx.error.includes('Failed to persist payment transaction'));
     }
 
-    const getTxTranId = () => String((txRow as Record<string, unknown> | null)?.tran_id || '');
+    // Test 2: Order link failure -> fail closed, no gateway URL returned
+    failTxPersist = false;
+    failOrderLink = true;
+    const resFailLink = await initiateSslCommerzSession({
+      order: ord,
+      appOrigin: 'https://fuglucollection.com',
+      env,
+    });
+    assert.equal(resFailLink.ok, false);
+    if (!resFailLink.ok) {
+      assert.equal(resFailLink.status, 500);
+      assert.ok(resFailLink.error.includes('Failed to link payment transaction'));
+    }
 
-    // Amount tamper attempt must be rejected
-    validationMode = 'tampered_amount';
-    const tamperedRes = await handleWorkerRequest(
-      new Request('https://fuglucollection.com/api/payments/sslcommerz/success', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
-          tran_id: getTxTranId(),
-          val_id: 'VAL123456',
-          value_a: 'FC-2026-77101',
-        }).toString(),
-      }),
-      env
-    );
-    assert.equal(tamperedRes.status, 302);
-    assert.ok((tamperedRes.headers.get('Location') || '').includes('payment=failed'));
-    assert.equal(orderRow.payment_verification_status, 'awaiting_gateway');
+    // Test 3: Successful session creation -> returns gateway URL and verified database writes
+    failOrderLink = false;
+    const resSuccess = await initiateSslCommerzSession({
+      order: ord,
+      appOrigin: 'https://fuglucollection.com',
+      env,
+    });
+    assert.equal(resSuccess.ok, true);
+    if (resSuccess.ok) {
+      assert.ok(resSuccess.gatewayUrl.includes('sandbox.sslcommerz.com/EasyCheckOut'));
+      assert.ok(resSuccess.tranId.startsWith('FC-2026-88001-'));
+      const tx = persistedTx as Record<string, unknown> | null;
+      const ordRow = updatedOrder as Record<string, unknown> | null;
+      assert.equal(tx?.status, 'initiated');
+      assert.equal(tx?.amount_bdt, 4920);
+      assert.equal(tx?.currency, 'BDT');
+      assert.equal(tx?.order_id, 'ord-ssl-init-1');
+      assert.equal(tx?.order_number, 'FC-2026-88001');
+      assert.equal(ordRow?.payment_gateway, 'sslcommerz');
+      assert.equal(ordRow?.payment_tx_id, resSuccess.tranId);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 
-    // Currency mismatch attempt must be rejected
-    validationMode = 'wrong_currency';
-    const wrongCurRes = await handleWorkerRequest(
+test('SSLCommerz hardening: callback rejects missing or forged transactions and linkage mismatches without order mutation', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    const env = makeEnv();
+    const orderRow: Record<string, unknown> = {
+      id: 'ord-ssl-link-1',
+      order_number: 'FC-2026-77102',
+      invoice_number: 'INV-FC-2026-77102',
+      customer_uid: null,
+      customer_name: 'Sadia Islam',
+      customer_phone: '01711002233',
+      address: 'Dhanmondi',
+      city: 'Dhaka',
+      shipping_zone: 'dhaka',
+      items: [{ productId: 'p1', titleEn: 'Test Dress', unitPriceBDT: 3500, quantity: 1 }],
+      subtotal_bdt: 3500,
+      discount_bdt: 0,
+      delivery_fee_bdt: 70,
+      total_bdt: 3570,
+      payment_method: 'card',
+      payment_verification_status: 'awaiting_gateway',
+      status: 'pending',
+    };
+
+    let txRow: Record<string, unknown> | null = null;
+    let orderPatchCallCount = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const u = new URL(urlStr);
+
+      if (u.pathname === '/rest/v1/payment_transactions') {
+        if ((init?.method || 'GET').toUpperCase() === 'GET') {
+          if (txRow && u.search.includes(encodeURIComponent(String(txRow.tran_id)))) {
+            return Response.json([txRow]);
+          }
+          return Response.json([]);
+        }
+      }
+
+      if (u.pathname === '/rest/v1/orders') {
+        if (u.search.includes('id=eq.ord-different-id')) {
+          return Response.json([]);
+        }
+        if ((init?.method || 'GET').toUpperCase() === 'PATCH') {
+          orderPatchCallCount += 1;
+          const patch = JSON.parse(String(init?.body || '{}'));
+          Object.assign(orderRow, patch);
+          return Response.json([orderRow]);
+        }
+        return Response.json([orderRow]);
+      }
+
+      return Response.json({ error: 'Not found' }, { status: 404 });
+    }) as typeof fetch;
+
+    // Test 1: Missing local transaction on IPN -> 404, order unchanged
+    const ipnMissingRes = await handleWorkerRequest(
       new Request('https://fuglucollection.com/api/payments/sslcommerz/ipn', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({
-          tran_id: getTxTranId(),
-          val_id: 'VAL123456',
-          value_a: 'FC-2026-77101',
+          tran_id: 'NON-EXISTENT-TRAN-ID',
+          val_id: 'VAL_MISSING',
         }).toString(),
       }),
       env
     );
-    assert.equal(wrongCurRes.status, 400);
+    assert.equal(ipnMissingRes.status, 404);
+    assert.equal(orderRow.payment_verification_status, 'awaiting_gateway');
+    assert.equal(orderPatchCallCount, 0);
 
-    // Valid validation confirms payment, updates order, dispatches CAPI + email, and redirects cleanly
-    validationMode = 'valid';
+    // Test 2: Missing local transaction on success redirect -> redirect to failed, order unchanged
+    const successMissingRes = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/api/payments/sslcommerz/success', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          tran_id: 'NON-EXISTENT-TRAN-ID',
+          val_id: 'VAL_MISSING',
+        }).toString(),
+      }),
+      env
+    );
+    assert.equal(successMissingRes.status, 302);
+    assert.ok((successMissingRes.headers.get('Location') || '').includes('payment=failed'));
+    assert.equal(orderRow.payment_verification_status, 'awaiting_gateway');
+    assert.equal(orderPatchCallCount, 0);
+
+    // Test 3: Forged fail/cancel callback without matching transaction -> no order mutation
+    const forgedCancelRes = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/api/payments/sslcommerz/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          tran_id: 'FORGED-CANCEL-TX',
+          value_a: 'FC-2026-77102',
+        }).toString(),
+      }),
+      env
+    );
+    assert.equal(forgedCancelRes.status, 302);
+    assert.ok((forgedCancelRes.headers.get('Location') || '').includes('payment=failed'));
+    assert.equal(orderRow.payment_verification_status, 'awaiting_gateway');
+    assert.equal(orderRow.status, 'pending');
+    assert.equal(orderPatchCallCount, 0);
+
+    // Test 4: Wrong order_id linkage in transaction row -> rejected
+    txRow = {
+      id: 'ptx-wrong-link',
+      tran_id: 'FC-2026-77102-TX1',
+      order_id: 'ord-different-id', // mismatch against ord-ssl-link-1
+      order_number: 'FC-2026-77102',
+      gateway: 'sslcommerz',
+      amount_bdt: 3570,
+      currency: 'BDT',
+      status: 'initiated',
+    };
+    const wrongLinkRes = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/api/payments/sslcommerz/ipn', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          tran_id: 'FC-2026-77102-TX1',
+          val_id: 'VAL_TEST',
+        }).toString(),
+      }),
+      env
+    );
+    assert.equal(wrongLinkRes.status, 404);
+    assert.equal(orderRow.payment_verification_status, 'awaiting_gateway');
+    assert.equal(orderPatchCallCount, 0);
+
+    // Test 5: Wrong order_number linkage in transaction row -> rejected
+    txRow.order_id = 'ord-ssl-link-1';
+    txRow.order_number = 'FC-2026-DIFFERENT'; // mismatch against orderRow.order_number
+    const wrongNumRes = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/api/payments/sslcommerz/ipn', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          tran_id: 'FC-2026-77102-TX1',
+          val_id: 'VAL_TEST',
+        }).toString(),
+      }),
+      env
+    );
+    assert.equal(wrongNumRes.status, 400);
+    assert.equal(orderRow.payment_verification_status, 'awaiting_gateway');
+    assert.equal(orderPatchCallCount, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('SSLCommerz hardening: rejects validation response mismatches and update failures fail closed', async () => {
+  const originalFetch = globalThis.fetch;
+  resetMetaCapiPurchaseDedupeForTest();
+
+  try {
+    const env = makeEnv();
+    const orderRow: Record<string, unknown> = {
+      id: 'ord-ssl-val-1',
+      order_number: 'FC-2026-77103',
+      invoice_number: 'INV-FC-2026-77103',
+      customer_uid: null,
+      customer_name: 'Nusrat Jahan',
+      customer_phone: '01755667788',
+      customer_email: 'nusrat@example.com',
+      address: 'Gulshan 1',
+      city: 'Dhaka',
+      shipping_zone: 'dhaka',
+      items: [
+        {
+          productId: 'prod-1',
+          variantId: 'v1',
+          titleEn: 'Emerald Velvet Three Piece',
+          titleBn: 'থ্রি পিস',
+          variantLabel: 'M',
+          sku: 'FC-101',
+          unitPriceBDT: 4850,
+          quantity: 1,
+        },
+      ],
+      subtotal_bdt: 4850,
+      discount_bdt: 0,
+      delivery_fee_bdt: 70,
+      total_bdt: 4920,
+      payment_method: 'card',
+      payment_verification_status: 'awaiting_gateway',
+      status: 'pending',
+      capi_purchase_sent_at: null,
+      created_at: '2026-12-10T10:00:00.000Z',
+    };
+
+    const txRow: Record<string, unknown> = {
+      id: 'ptx-ssl-103',
+      tran_id: 'FC-2026-77103-TX',
+      order_id: 'ord-ssl-val-1',
+      order_number: 'FC-2026-77103',
+      gateway: 'sslcommerz',
+      amount_bdt: 4920,
+      currency: 'BDT',
+      status: 'initiated',
+    };
+
+    let capiDispatchCount = 0;
+    let emailDispatchCount = 0;
+    let validationOverride: Record<string, unknown> = {};
+    let failTxUpdate = false;
+    let failOrderUpdate = false;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const u = new URL(urlStr);
+
+      if (u.hostname === 'sandbox.sslcommerz.com' && u.pathname === '/validator/api/validationserverAPI.php') {
+        return Response.json({
+          status: 'VALIDATED',
+          tran_id: 'FC-2026-77103-TX',
+          val_id: 'VAL123456',
+          bank_tran_id: 'BANK999',
+          currency_type: 'BDT',
+          amount: '4920.00',
+          ...validationOverride,
+        });
+      }
+
+      if (u.hostname === 'graph.facebook.com') {
+        capiDispatchCount += 1;
+        return Response.json({ events_received: 1 });
+      }
+
+      if (u.hostname === 'api.resend.com') {
+        emailDispatchCount += 1;
+        return Response.json({ id: 'email_msg_123' });
+      }
+
+      if (u.pathname === '/rest/v1/payment_transactions') {
+        if ((init?.method || 'GET').toUpperCase() === 'PATCH') {
+          if (failTxUpdate) {
+            return new Response('Database error on transaction update', { status: 500 });
+          }
+          const patch = JSON.parse(String(init?.body || '{}'));
+          Object.assign(txRow, patch);
+          return Response.json([txRow]);
+        }
+        return Response.json([txRow]);
+      }
+
+      if (u.pathname === '/rest/v1/orders') {
+        if ((init?.method || 'GET').toUpperCase() === 'PATCH') {
+          if (failOrderUpdate) {
+            return new Response('Database error on order update', { status: 500 });
+          }
+          const patch = JSON.parse(String(init?.body || '{}'));
+          Object.assign(orderRow, patch);
+          return Response.json([orderRow]);
+        }
+        return Response.json([orderRow]);
+      }
+
+      if (u.pathname === '/rest/v1/email_logs') {
+        return Response.json({}, { status: 201 });
+      }
+
+      return Response.json({ error: `Unexpected URL: ${urlStr}` }, { status: 500 });
+    }) as typeof fetch;
+
+    const postCallback = (action: 'success' | 'ipn' = 'ipn') =>
+      handleWorkerRequest(
+        new Request(`https://fuglucollection.com/api/payments/sslcommerz/${action}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            tran_id: 'FC-2026-77103-TX',
+            val_id: 'VAL123456',
+            value_a: 'FC-2026-77103',
+          }).toString(),
+        }),
+        env
+      );
+
+    // Test 1: Wrong tran_id in validation response -> rejected
+    validationOverride = { tran_id: 'WRONG-VALIDATION-TRAN-ID' };
+    const wrongTranIdRes = await postCallback('ipn');
+    assert.equal(wrongTranIdRes.status, 400);
+    assert.equal(orderRow.payment_verification_status, 'awaiting_gateway');
+    assert.equal(capiDispatchCount, 0);
+
+    // Test 2: Amount mismatch against transaction row -> rejected
+    txRow.amount_bdt = 3000; // mismatch against 4920
+    validationOverride = { tran_id: 'FC-2026-77103-TX', amount: '4920.00' };
+    const txAmountMismatchRes = await postCallback('ipn');
+    assert.equal(txAmountMismatchRes.status, 400);
+    assert.equal(orderRow.payment_verification_status, 'awaiting_gateway');
+    assert.equal(capiDispatchCount, 0);
+    txRow.amount_bdt = 4920; // restore
+
+    // Test 3: Amount mismatch against order total -> rejected
+    validationOverride = { tran_id: 'FC-2026-77103-TX', amount: '10.00' };
+    const orderAmountMismatchRes = await postCallback('ipn');
+    assert.equal(orderAmountMismatchRes.status, 400);
+    assert.equal(orderRow.payment_verification_status, 'awaiting_gateway');
+    assert.equal(capiDispatchCount, 0);
+
+    // Test 4: Currency mismatch -> rejected
+    validationOverride = { tran_id: 'FC-2026-77103-TX', amount: '4920.00', currency_type: 'USD' };
+    const curMismatchRes = await postCallback('ipn');
+    assert.equal(curMismatchRes.status, 400);
+    assert.equal(orderRow.payment_verification_status, 'awaiting_gateway');
+    assert.equal(capiDispatchCount, 0);
+
+    // Test 5: Invalid gateway status -> rejected
+    validationOverride = { tran_id: 'FC-2026-77103-TX', amount: '4920.00', currency_type: 'BDT', status: 'FAILED' };
+    const statusInvalidRes = await postCallback('ipn');
+    assert.equal(statusInvalidRes.status, 400);
+    assert.equal(orderRow.payment_verification_status, 'awaiting_gateway');
+    assert.equal(capiDispatchCount, 0);
+
+    // Test 6: Transaction update failure -> order is NOT marked verified, no CAPI or email
+    validationOverride = { tran_id: 'FC-2026-77103-TX', amount: '4920.00', currency_type: 'BDT', status: 'VALIDATED' };
+    failTxUpdate = true;
+    const txUpdateFailRes = await postCallback('ipn');
+    assert.equal(txUpdateFailRes.status, 500);
+    assert.equal(orderRow.payment_verification_status, 'awaiting_gateway');
+    assert.equal(capiDispatchCount, 0);
+    assert.equal(emailDispatchCount, 0);
+    failTxUpdate = false;
+
+    // Test 7: Order update failure -> fails closed, no CAPI or email dispatch
+    failOrderUpdate = true;
+    const orderUpdateFailRes = await postCallback('ipn');
+    assert.equal(orderUpdateFailRes.status, 500);
+    assert.equal(capiDispatchCount, 0);
+    assert.equal(emailDispatchCount, 0);
+    failOrderUpdate = false;
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('SSLCommerz hardening: valid response verifies order, deduplicates duplicates, and preserves verified state against delayed fail/cancel', async () => {
+  const originalFetch = globalThis.fetch;
+  resetMetaCapiPurchaseDedupeForTest();
+
+  try {
+    const env = makeEnv();
+    const orderRow: Record<string, unknown> = {
+      id: 'ord-ssl-verified-1',
+      order_number: 'FC-2026-77104',
+      invoice_number: 'INV-FC-2026-77104',
+      customer_uid: null,
+      customer_name: 'Nusrat Jahan',
+      customer_phone: '01755667788',
+      customer_email: 'nusrat@example.com',
+      address: 'Gulshan 1',
+      city: 'Dhaka',
+      shipping_zone: 'dhaka',
+      items: [
+        {
+          productId: 'prod-1',
+          variantId: 'v1',
+          titleEn: 'Emerald Velvet Three Piece',
+          titleBn: 'থ্রি পিস',
+          variantLabel: 'M',
+          sku: 'FC-101',
+          unitPriceBDT: 4850,
+          quantity: 1,
+        },
+      ],
+      subtotal_bdt: 4850,
+      discount_bdt: 0,
+      delivery_fee_bdt: 70,
+      total_bdt: 4920,
+      payment_method: 'card',
+      payment_verification_status: 'awaiting_gateway',
+      status: 'pending',
+      capi_purchase_sent_at: null,
+      created_at: '2026-12-10T10:00:00.000Z',
+    };
+
+    const txRow: Record<string, unknown> = {
+      id: 'ptx-ssl-104',
+      tran_id: 'FC-2026-77104-TX',
+      order_id: 'ord-ssl-verified-1',
+      order_number: 'FC-2026-77104',
+      gateway: 'sslcommerz',
+      amount_bdt: 4920,
+      currency: 'BDT',
+      status: 'initiated',
+    };
+
+    let capiDispatchCount = 0;
+    let emailDispatchCount = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const u = new URL(urlStr);
+
+      if (u.hostname === 'sandbox.sslcommerz.com' && u.pathname === '/validator/api/validationserverAPI.php') {
+        return Response.json({
+          status: 'VALIDATED',
+          tran_id: 'FC-2026-77104-TX',
+          val_id: 'VAL123456',
+          bank_tran_id: 'BANK999',
+          currency_type: 'BDT',
+          amount: '4920.00',
+        });
+      }
+
+      if (u.hostname === 'graph.facebook.com') {
+        capiDispatchCount += 1;
+        return Response.json({ events_received: 1 });
+      }
+
+      if (u.hostname === 'api.resend.com') {
+        emailDispatchCount += 1;
+        return Response.json({ id: 'email_msg_123' });
+      }
+
+      if (u.pathname === '/rest/v1/payment_transactions') {
+        if ((init?.method || 'GET').toUpperCase() === 'PATCH') {
+          const patch = JSON.parse(String(init?.body || '{}'));
+          Object.assign(txRow, patch);
+          return Response.json([txRow]);
+        }
+        return Response.json([txRow]);
+      }
+
+      if (u.pathname === '/rest/v1/orders') {
+        if ((init?.method || 'GET').toUpperCase() === 'PATCH') {
+          const patch = JSON.parse(String(init?.body || '{}'));
+          Object.assign(orderRow, patch);
+          return Response.json([orderRow]);
+        }
+        return Response.json([orderRow]);
+      }
+
+      if (u.pathname === '/rest/v1/email_logs') {
+        return Response.json({}, { status: 201 });
+      }
+
+      return Response.json({ error: `Unexpected URL: ${urlStr}` }, { status: 500 });
+    }) as typeof fetch;
+
+    // Test 1: Valid matching transaction and valid SSLCommerz response -> verified
     const successRes = await handleWorkerRequest(
       new Request('https://fuglucollection.com/api/payments/sslcommerz/success', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({
-          tran_id: getTxTranId(),
+          tran_id: 'FC-2026-77104-TX',
           val_id: 'VAL123456',
-          value_a: 'FC-2026-77101',
+          value_a: 'FC-2026-77104',
         }).toString(),
       }),
       env
     );
     assert.equal(successRes.status, 302);
-    assert.ok((successRes.headers.get('Location') || '').includes('/track?order=FC-2026-77101&payment=success'));
+    assert.ok((successRes.headers.get('Location') || '').includes('/track?order=FC-2026-77104&payment=success'));
     assert.equal(orderRow.payment_verification_status, 'verified');
     assert.equal(orderRow.status, 'confirmed');
+    assert.equal(txRow.status, 'validated');
     assert.equal(capiDispatchCount, 1);
+    assert.equal(emailDispatchCount, 1);
 
-    // Cancel callback marks cancelled without validating
-    const cancelRes = await handleWorkerRequest(
-      new Request('https://fuglucollection.com/api/payments/sslcommerz/cancel?value_a=FC-2026-77101', {
+    // Test 2: Duplicate valid callback -> safely deduplicated without duplicate Purchase/email
+    const duplicateRes = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/api/payments/sslcommerz/ipn', {
         method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          tran_id: 'FC-2026-77104-TX',
+          val_id: 'VAL123456',
+          value_a: 'FC-2026-77104',
+        }).toString(),
       }),
       env
     );
-    assert.equal(cancelRes.status, 302);
-    assert.ok((cancelRes.headers.get('Location') || '').includes('payment=cancelled'));
+    assert.equal(duplicateRes.status, 200);
+    const dupBody = (await duplicateRes.json()) as { ok: boolean; deduplicated?: boolean };
+    assert.equal(dupBody.ok, true);
+    assert.equal(dupBody.deduplicated, true);
+    assert.equal(capiDispatchCount, 1); // No duplicate CAPI call
+    assert.equal(emailDispatchCount, 1); // No duplicate email call
+
+    // Test 3: Delayed fail/cancel callback after successful verification -> verified state preserved
+    const delayedCancelRes = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/api/payments/sslcommerz/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          tran_id: 'FC-2026-77104-TX',
+          value_a: 'FC-2026-77104',
+        }).toString(),
+      }),
+      env
+    );
+    assert.equal(delayedCancelRes.status, 302);
+    assert.ok((delayedCancelRes.headers.get('Location') || '').includes('payment=success'));
+    assert.equal(orderRow.payment_verification_status, 'verified');
+    assert.equal(orderRow.status, 'confirmed');
+    assert.equal(txRow.status, 'validated');
+
+    // Test 4: Valid cancel callback for an UNVERIFIED transaction -> marks cancelled
+    const unverifiedTxRow: Record<string, unknown> = {
+      id: 'ptx-ssl-105',
+      tran_id: 'FC-2026-77105-TX',
+      order_id: 'ord-ssl-unverified-1',
+      order_number: 'FC-2026-77105',
+      gateway: 'sslcommerz',
+      amount_bdt: 4920,
+      currency: 'BDT',
+      status: 'initiated',
+    };
+    const unverifiedOrderRow: Record<string, unknown> = {
+      ...orderRow,
+      id: 'ord-ssl-unverified-1',
+      order_number: 'FC-2026-77105',
+      payment_verification_status: 'awaiting_gateway',
+      status: 'pending',
+    };
+
+    // Swap DB fetch to point to unverified order and transaction
+    const oldFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const u = new URL(urlStr);
+      if (u.pathname === '/rest/v1/payment_transactions') {
+        if ((init?.method || 'GET').toUpperCase() === 'PATCH') {
+          const patch = JSON.parse(String(init?.body || '{}'));
+          Object.assign(unverifiedTxRow, patch);
+          return Response.json([unverifiedTxRow]);
+        }
+        return Response.json([unverifiedTxRow]);
+      }
+      if (u.pathname === '/rest/v1/orders') {
+        if ((init?.method || 'GET').toUpperCase() === 'PATCH') {
+          const patch = JSON.parse(String(init?.body || '{}'));
+          Object.assign(unverifiedOrderRow, patch);
+          return Response.json([unverifiedOrderRow]);
+        }
+        return Response.json([unverifiedOrderRow]);
+      }
+      return oldFetch(input, init);
+    }) as typeof fetch;
+
+    const validCancelRes = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/api/payments/sslcommerz/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          tran_id: 'FC-2026-77105-TX',
+          value_a: 'FC-2026-77105',
+        }).toString(),
+      }),
+      env
+    );
+    assert.equal(validCancelRes.status, 302);
+    assert.ok((validCancelRes.headers.get('Location') || '').includes('payment=cancelled'));
+    assert.equal(unverifiedTxRow.status, 'cancelled');
+    assert.equal(unverifiedOrderRow.payment_verification_status, 'failed');
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -801,4 +1480,159 @@ test('migration 008 and runtime model constants match production readiness requi
   assert.ok(workerIdx.includes("'gemini-4-hydrogen'"));
   assert.ok(!agentA.includes('gemini-2.5'));
   assert.ok(!agentB.includes('gemini-2.5'));
+});
+
+test('Atomic Product & Inventory Synchronization (save_product_atomic): successful create/update, variant removal, duplicate variants, and simulated failure rollback', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    const env = makeEnv();
+    const productRows = new Map<string, Record<string, unknown>>();
+    const stockRows = new Map<string, Record<string, unknown>>();
+    let simulateDbFailure = false;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const u = new URL(urlStr);
+
+      if (u.pathname === '/auth/v1/user') {
+        const auth = new Headers(init?.headers).get('Authorization') || '';
+        if (auth === 'Bearer token-admin') {
+          return Response.json({ id: 'uid-admin', email: 'admin@fuglu.com', email_confirmed_at: '2026-01-01T00:00:00Z' });
+        }
+        return Response.json({ error: 'Unauthorized' }, { status: 401 });
+      }
+
+      if (u.pathname === '/rest/v1/admins') {
+        return Response.json([{ uid: 'uid-admin', role: 'super_admin' }]);
+      }
+
+      if (u.pathname === '/rest/v1/categories') {
+        return Response.json([{ id: 'cat-apparel', parent_id: null }]);
+      }
+
+      if (u.pathname === '/rest/v1/rpc/save_product_atomic') {
+        if (simulateDbFailure) {
+          return new Response('Database deadlock / check constraint violation', { status: 500 });
+        }
+        const body = JSON.parse(String(init?.body || '{}')) as { p_product: Record<string, unknown>; p_variants: Array<Record<string, unknown>> };
+        const prod = body.p_product;
+        const variants = body.p_variants || [];
+
+        const prodId = String(prod.id || '');
+        if (!prodId) {
+          return Response.json({ message: 'Product ID is required.' }, { status: 400 });
+        }
+
+        // Check for duplicate variant IDs in payload
+        const varIds = variants.map((v) => String(v.id || ''));
+        const uniqueIds = new Set(varIds);
+        if (uniqueIds.size !== varIds.length) {
+          return Response.json({ message: 'Duplicate variant ID detected.' }, { status: 400 });
+        }
+
+        productRows.set(prodId, prod);
+
+        // Reconcile stock rows without deleting before upserting replacements
+        const incomingVariantIds = new Set(variants.map((v) => String(v.id)));
+        for (const [stockKey, stockRow] of stockRows.entries()) {
+          if (stockRow.product_id === prodId && !incomingVariantIds.has(String(stockRow.variant_id))) {
+            stockRows.delete(stockKey);
+          }
+        }
+
+        for (const v of variants) {
+          const varId = String(v.id);
+          const stockKey = `${prodId}_${varId}`;
+          stockRows.set(stockKey, {
+            id: stockKey,
+            product_id: prodId,
+            variant_id: varId,
+            stock: Math.max(0, Number(v.stock || 0)),
+            updated_at: new Date().toISOString(),
+          });
+        }
+
+        return Response.json({ ok: true, productId: prodId, variantCount: variants.length });
+      }
+
+      return Response.json({ error: `Unexpected URL: ${urlStr}` }, { status: 404 });
+    }) as typeof fetch;
+
+    const createProductReq = async (payload: Record<string, unknown>, authHeader = 'Bearer token-admin') => {
+      return handleWorkerRequest(
+        new Request('https://fuglucollection.com/api/admin/products', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: authHeader,
+          },
+          body: JSON.stringify(payload),
+        }),
+        env
+      );
+    };
+
+    // 1. Successful Create with multiple variants
+    const createRes = await createProductReq({
+      id: 'prod-test-1',
+      titleEn: 'Velvet Stitched Gown',
+      categoryId: 'cat-apparel',
+      priceBDT: 5500,
+      variants: [
+        { id: 'v-s', labelEn: 'Small', sku: 'GOWN-S', stock: 15 },
+        { id: 'v-m', labelEn: 'Medium', sku: 'GOWN-M', stock: 25 },
+      ],
+    });
+    assert.equal(createRes.status, 200);
+    const createData = (await createRes.json()) as { ok: boolean };
+    assert.equal(createData.ok, true);
+    assert.equal(stockRows.size, 2);
+    assert.equal(stockRows.get('prod-test-1_v-s')?.stock, 15);
+    assert.equal(stockRows.get('prod-test-1_v-m')?.stock, 25);
+
+    // 2. Successful Update with Variant Removal (removing 'v-m', adding 'v-l')
+    const updateRes = await createProductReq({
+      id: 'prod-test-1',
+      titleEn: 'Velvet Stitched Gown (Updated)',
+      categoryId: 'cat-apparel',
+      priceBDT: 5500,
+      variants: [
+        { id: 'v-s', labelEn: 'Small', sku: 'GOWN-S', stock: 12 },
+        { id: 'v-l', labelEn: 'Large', sku: 'GOWN-L', stock: 8 },
+      ],
+    });
+    assert.equal(updateRes.status, 200);
+    assert.equal(stockRows.size, 2); // 'v-m' should be safely removed, 'v-s' and 'v-l' kept
+    assert.equal(stockRows.get('prod-test-1_v-s')?.stock, 12);
+    assert.equal(stockRows.get('prod-test-1_v-l')?.stock, 8);
+    assert.equal(stockRows.has('prod-test-1_v-m'), false);
+
+    // 3. Duplicate Variants -> rejected with 400 error
+    const duplicateVarRes = await createProductReq({
+      id: 'prod-test-1',
+      titleEn: 'Velvet Stitched Gown',
+      categoryId: 'cat-apparel',
+      priceBDT: 5500,
+      variants: [
+        { id: 'v-dup', labelEn: 'Standard 1', sku: 'DUP-1', stock: 10 },
+        { id: 'v-dup', labelEn: 'Standard 2', sku: 'DUP-2', stock: 5 },
+      ],
+    });
+    assert.equal(duplicateVarRes.status, 400);
+
+    // 4. Simulated Database Failure / Rollback -> error returned, product/stock state uncorrupted
+    simulateDbFailure = true;
+    const failRes = await createProductReq({
+      id: 'prod-fail-1',
+      titleEn: 'Failed Product',
+      categoryId: 'cat-apparel',
+      priceBDT: 2000,
+      variants: [{ id: 'v-fail', labelEn: 'One', sku: 'FAIL-1', stock: 5 }],
+    });
+    assert.equal(failRes.status, 400);
+    assert.equal(productRows.has('prod-fail-1'), false);
+    assert.equal(stockRows.has('prod-fail-1_v-fail'), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

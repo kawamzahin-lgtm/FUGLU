@@ -1,11 +1,12 @@
-import type { WorkerEnv } from './supabaseAuth';
+import { logWorkerEvent, type WorkerEnv } from './supabaseAuth';
 
 export interface RateLimitDecision {
   allowed: boolean;
   remaining: number;
   limit: number;
   retryAfterSeconds: number;
-  source: 'cf_binding' | 'cf_cache' | 'memory';
+  source: 'cf_binding' | 'memory' | 'unavailable';
+  unavailable?: boolean;
 }
 
 interface MemoryBucket {
@@ -15,16 +16,12 @@ interface MemoryBucket {
 
 const memoryBuckets = new Map<string, MemoryBucket>();
 
-function getCfDefaultCache(): Cache | null {
-  try {
-    if (typeof caches !== 'undefined' && caches && 'default' in caches) {
-      return (caches as unknown as { default: Cache }).default;
-    }
-  } catch {
-    // Running inside Node / unit tests
-  }
-  return null;
-}
+/**
+ * Base threshold configured in wrangler.toml [[ratelimits]] binding.
+ * Each route consumes a weighted delta = Math.ceil(BASE_THRESHOLD / routeLimit),
+ * allowing a single 120-unit binding to enforce isolated approximate per-route limits.
+ */
+export const CF_RATE_LIMITER_BASE_THRESHOLD = 120;
 
 export async function checkDistributedRateLimit(params: {
   ip: string;
@@ -32,83 +29,70 @@ export async function checkDistributedRateLimit(params: {
   max: number;
   windowSeconds: number;
   env: WorkerEnv;
+  delta?: number;
   ctx?: { waitUntil?: (p: Promise<unknown>) => void };
 }): Promise<RateLimitDecision> {
-  const { ip, bucket, max, windowSeconds, env, ctx } = params;
+  const { ip, bucket, max, windowSeconds, env } = params;
   const cleanIp = (ip || 'unknown').replace(/[^a-zA-Z0-9.:_-]/g, '_').slice(0, 80);
   const key = `${bucket}:${cleanIp}`;
+  const isProd = (env.ENVIRONMENT || '').trim().toLowerCase() === 'production';
 
-  // 1. Prefer native Cloudflare Workers RateLimit binding when configured
+  const routeLimit = Math.max(1, max);
+  // Calculate weighted delta: delta = Math.ceil(120 / routeLimit)
+  const delta =
+    params.delta && params.delta > 0
+      ? params.delta
+      : Math.max(1, Math.ceil(CF_RATE_LIMITER_BASE_THRESHOLD / routeLimit));
+
+  // 1. Cloudflare native Rate Limiting binding
   if (env.RATE_LIMITER && typeof env.RATE_LIMITER.limit === 'function') {
     try {
-      const outcome = await env.RATE_LIMITER.limit({ key });
+      const outcome = await env.RATE_LIMITER.limit({ key, delta });
       return {
         allowed: outcome.success,
         remaining: outcome.success ? Math.max(0, max - 1) : 0,
         limit: max,
-        retryAfterSeconds: outcome.success ? 0 : windowSeconds,
+        retryAfterSeconds: outcome.success ? 0 : windowSeconds || 60,
         source: 'cf_binding',
       };
-    } catch {
-      // Fall through cleanly if binding throws
+    } catch (err) {
+      if (isProd) {
+        logWorkerEvent('error', 'rate_limiter_binding_exception', {
+          bucket,
+          message: err instanceof Error ? err.message : 'Rate limiter exception',
+        });
+        return {
+          allowed: false,
+          remaining: 0,
+          limit: max,
+          retryAfterSeconds: windowSeconds || 60,
+          source: 'unavailable',
+          unavailable: true,
+        };
+      }
+      // In development / test, fall through to in-memory fallback if binding throws
     }
+  } else if (isProd) {
+    // In production, missing native binding must fail closed (HTTP 503)
+    logWorkerEvent('error', 'rate_limiter_missing_in_production', {
+      bucket,
+    });
+    return {
+      allowed: false,
+      remaining: 0,
+      limit: max,
+      retryAfterSeconds: windowSeconds || 60,
+      source: 'unavailable',
+      unavailable: true,
+    };
   }
 
+  // 2. Bounded in-memory fallback for local development and automated tests ONLY
   const windowMs = Math.max(1000, windowSeconds * 1000);
   const now = Date.now();
   const windowSlot = Math.floor(now / windowMs);
   const retryAfterSeconds = Math.max(1, Math.ceil(((windowSlot + 1) * windowMs - now) / 1000));
 
-  // 2. Cloudflare Edge Cache API counter across Worker isolates within POP
-  const cfCache = getCfDefaultCache();
-  if (cfCache) {
-    const cacheKey = new Request(
-      `https://ratelimit.fuglucollection.internal/${encodeURIComponent(key)}/${windowSlot}`
-    );
-    try {
-      const hit = await cfCache.match(cacheKey);
-      let count = 0;
-      if (hit) {
-        const parsed = (await hit.json().catch(() => ({ count: 0 }))) as { count?: number };
-        count = Math.max(0, Number(parsed.count || 0));
-      }
-      if (count >= max) {
-        return {
-          allowed: false,
-          remaining: 0,
-          limit: max,
-          retryAfterSeconds,
-          source: 'cf_cache',
-        };
-      }
-      const nextCount = count + 1;
-      const putPromise = cfCache
-        .put(
-          cacheKey,
-          new Response(JSON.stringify({ count: nextCount }), {
-            status: 200,
-            headers: {
-              'Content-Type': 'application/json',
-              'Cache-Control': `public, max-age=${windowSeconds}`,
-            },
-          })
-        )
-        .catch(() => undefined);
-      if (ctx?.waitUntil) ctx.waitUntil(putPromise);
-      else await putPromise;
-      return {
-        allowed: true,
-        remaining: Math.max(0, max - nextCount),
-        limit: max,
-        retryAfterSeconds: 0,
-        source: 'cf_cache',
-      };
-    } catch {
-      // Fall through to memory bucket
-    }
-  }
-
-  // 3. Node / local fallback (bounded memory map)
   if (memoryBuckets.size >= 2000) {
     for (const [k, v] of memoryBuckets.entries()) {
       if (now > v.resetAt) memoryBuckets.delete(k);
@@ -160,6 +144,22 @@ export function rateLimitExceededResponse(
   message: string,
   extraHeaders: Record<string, string> = {}
 ): Response {
+  if (decision.unavailable || decision.source === 'unavailable') {
+    return Response.json(
+      {
+        error: 'Rate limiting service is temporarily unavailable. Please retry shortly.',
+        retryAfterSeconds: decision.retryAfterSeconds || 60,
+      },
+      {
+        status: 503,
+        headers: {
+          ...extraHeaders,
+          'Retry-After': String(decision.retryAfterSeconds || 60),
+        },
+      }
+    );
+  }
+
   return Response.json(
     { error: message, retryAfterSeconds: decision.retryAfterSeconds },
     {
@@ -173,3 +173,24 @@ export function rateLimitExceededResponse(
     }
   );
 }
+
+export function rateLimitUnavailableResponse(
+  decision?: Partial<RateLimitDecision>,
+  extraHeaders: Record<string, string> = {}
+): Response {
+  const retryAfter = decision?.retryAfterSeconds || 60;
+  return Response.json(
+    {
+      error: 'Rate limiting service is temporarily unavailable. Please retry shortly.',
+      retryAfterSeconds: retryAfter,
+    },
+    {
+      status: 503,
+      headers: {
+        ...extraHeaders,
+        'Retry-After': String(retryAfter),
+      },
+    }
+  );
+}
+

@@ -8,6 +8,18 @@ ENVIRONMENT = "production"
 ENABLE_MOCK_FALLBACK = "false"
 GEMINI_MODEL = "gemini-4-hydrogen"
 
+# Cloudflare Native Rate Limiting binding
+# Base capacity: 120 units per key over a 60-second period.
+# Note: namespace_id must be a positive integer and unique within your Cloudflare account.
+# If "1001" is already in use by another worker in the same account, allocate an unused integer (e.g. 1002, 1003).
+[[ratelimits]]
+name = "RATE_LIMITER"
+namespace_id = "1001"
+
+[ratelimits.simple]
+limit = 120
+period = 60
+
 # Production secrets (configure via `wrangler secret put <NAME>`):
 # - GEMINI_API_KEY
 # - SUPABASE_URL

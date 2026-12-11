@@ -79,9 +79,28 @@ STEP 2: DEPLOY CLOUDFLARE WORKER (BACKEND AI & META CAPI API)
    - Optional while verifying Meta Events Manager Test Events tool:
      wrangler secret put META_TEST_EVENT_CODE
 
-4. Ensure mock fallback is disabled in production (`ENVIRONMENT = "production"` and `ENABLE_MOCK_FALLBACK = "false"`).
+4. Cloudflare Native Rate Limiting Binding (`RATE_LIMITER`):
+   - `wrangler.toml` pre-configures a native Rate Limiting binding:
+     [[ratelimits]]
+     name = "RATE_LIMITER"
+     namespace_id = "1001"
+     [ratelimits.simple]
+     limit = 120
+     period = 60
+   - Namespace ID: "1001" must be a unique positive integer within your Cloudflare account. If 1001 is already in use by another worker in your account, change it to any unused integer (e.g. 1002, 1003).
+   - Weighted Per-Route Limits: All 10 rate-limited worker routes share this single 120-unit/60s binding using isolated keys (`<bucket>:<client-ip>`) and weighted requests (`delta = Math.ceil(120 / routeLimit)`).
+     For example:
+     - /api/orders/place (limit 15) consumes delta = 8
+     - /api/orders/track (limit 30) consumes delta = 4
+     - /api/support/ticket (limit 10) consumes delta = 12
+     - /api/analytics/track (limit 120) consumes delta = 1
+   - Approximate Edge Regional Behavior: Cloudflare rate limit counters are computed and enforced per edge PoP/data-center location (regional approximation), providing low-latency distributed protection without cross-continental lock contention. (If strict centralized global state is ever required in the future, Cloudflare Durable Objects can be considered).
+   - Production Fail-Closed Policy: In production (`ENVIRONMENT = "production"`), if the `RATE_LIMITER` binding is missing or throws an internal edge error, the worker strictly fails closed with HTTP 503 and Retry-After headers to prevent rate limit bypasses.
+   - Dashboard Verification: After running `npx wrangler deploy`, navigate to Cloudflare Dashboard -> Workers & Pages -> fuglu-collection-worker -> Settings -> Bindings -> Rate Limiting, and verify that `RATE_LIMITER` is active with namespace 1001.
 
-5. Deploy the Worker:
+5. Ensure mock fallback is disabled in production (`ENVIRONMENT = "production"` and `ENABLE_MOCK_FALLBACK = "false"`).
+
+6. Deploy the Worker:
    npx wrangler deploy
 
 --------------------------------------------------------------------------------

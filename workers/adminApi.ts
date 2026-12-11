@@ -25,6 +25,7 @@ import {
   supabaseRestSelect,
   supabaseRestUpdate,
   supabaseRestUpsert,
+  supabaseServiceRpc,
   verifyAdminRole,
   verifySupabaseToken,
   type VerifiedSupabaseUser,
@@ -544,38 +545,32 @@ export async function handleAdminMutationOrQuery(
       updated_at: new Date().toISOString(),
     };
 
-    const res = await supabaseRestUpsert({ table: 'products', row, env });
-    if (!res.ok) {
-      return Response.json({ error: res.error || 'Failed to save product.' }, { status: 400 });
-    }
-
-    // Reconcile product_stock atomically for all active variants
-    await supabaseRestDelete({
-      table: 'product_stock',
-      filterQuery: `product_id=eq.${encodeURIComponent(id)}`,
+    // Invoke atomic PostgreSQL function save_product_atomic via service role RPC
+    const atomicRes = await supabaseServiceRpc<{ ok: boolean; productId: string; variantCount: number }>(
+      'save_product_atomic',
+      {
+        p_product: row,
+        p_variants: variants,
+      },
       env,
-    }).catch(() => undefined);
-
-    await Promise.all(
-      variants.map((v) =>
-        supabaseRestUpsert({
-          table: 'product_stock',
-          row: {
-            id: `${id}_${v.id}`,
-            product_id: id,
-            variant_id: v.id,
-            stock: Math.max(0, v.stock),
-            updated_at: new Date().toISOString(),
-          },
-          env,
-        })
-      )
+      12000
     );
+
+    if (!atomicRes.ok) {
+      logWorkerEvent('error', 'admin_product_atomic_save_failed', {
+        productId: id,
+        error: atomicRes.error,
+      });
+      return Response.json(
+        { error: atomicRes.error || 'Failed to save product and synchronize inventory atomically.' },
+        { status: 400, headers: NO_STORE_HEADERS }
+      );
+    }
 
     await purgeStorefrontCaches(ctx);
     logWorkerEvent('info', 'admin_mutation_audit', {
       uid: auth.user.uid,
-      action: 'save_product',
+      action: 'save_product_atomic',
       productId: id,
     });
 

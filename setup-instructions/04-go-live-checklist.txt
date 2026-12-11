@@ -79,8 +79,11 @@ PART B: PRE-LAUNCH PRODUCTION CHECKLIST
     - Verified `.env` is NOT committed to Git (`git status`).
     - Cloudflare Pages has ONLY public `VITE_*` variables (`VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `VITE_ENABLE_MOCK_FALLBACK=false`, optional `VITE_META_PIXEL_ID`, `VITE_GTM_CONTAINER_ID`).
     - Cloudflare Worker secrets set via `wrangler secret put`:
-      SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY, GEMINI_API_KEY, META_PIXEL_ID, META_CAPI_ACCESS_TOKEN (and optional TURNSTILE_SECRET_KEY).
+      SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY, GEMINI_API_KEY, META_PIXEL_ID, META_CAPI_ACCESS_TOKEN (and optional TURNSTILE_SECRET_KEY, SSLCZ_STORE_ID, SSLCZ_STORE_PASSWD, RESEND_API_KEY).
     - Confirmed `ENVIRONMENT = "production"` and `ENABLE_MOCK_FALLBACK = "false"` in `wrangler.toml`.
+    - Confirmed `wrangler.toml` native rate limiter configuration:
+      `[[ratelimits]] name = "RATE_LIMITER" namespace_id = "1001" [ratelimits.simple] limit = 120 period = 60`.
+    - Verified in Cloudflare Dashboard (Workers & Pages -> Settings -> Bindings -> Rate Limiting) that `RATE_LIMITER` is bound and active (production fails closed with HTTP 503 if missing).
 
 [ ] 3. END-TO-END SMOKE TESTS ON LIVE DOMAIN
     - Home (`/`) & Shop (`/shop`) load products & categories from `/api/storefront` and Supabase.
@@ -92,6 +95,7 @@ PART B: PRE-LAUNCH PRODUCTION CHECKLIST
     - Meta Events Manager "Test Events" shows deduplicated Browser + Server events (`ViewContent`, `AddToCart`, `InitiateCheckout`, `Purchase`), and `META_TEST_EVENT_CODE` was deleted afterward.
 
 [ ] 4. BUILD & AUDIT SIGN-OFF
+    - `npm test` runs full suite (`src/lib/*.test.ts workers/*.test.ts`) with all 71 tests passing cleanly.
     - `npm run lint` passes with zero errors.
     - `npm run build` produces clean `dist/` bundle.
     - `bun audit` / `npm audit` reports zero high/critical vulnerabilities.

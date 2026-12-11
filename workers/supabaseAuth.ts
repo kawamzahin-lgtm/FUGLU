@@ -5,7 +5,7 @@ import {
 } from '../src/lib/mockAccess';
 
 export interface CloudflareRateLimitBinding {
-  limit(opts: { key: string }): Promise<{ success: boolean }>;
+  limit(opts: { key: string; delta?: number }): Promise<{ success: boolean }>;
 }
 
 export interface WorkerEnv {
@@ -494,7 +494,8 @@ export async function supabaseRestUpdate(params: {
   patch: Record<string, unknown>;
   env: WorkerEnv;
   userAccessToken?: string;
-}): Promise<{ ok: boolean; error?: string }> {
+  returnRepresentation?: boolean;
+}): Promise<{ ok: boolean; error?: string; affectedRows?: number; rows?: Record<string, unknown>[] }> {
   const { url, anonKey, serviceKey } = getSupabaseConfig(params.env);
   const apiKey = serviceKey || anonKey;
   const bearer = serviceKey || params.userAccessToken || anonKey;
@@ -502,13 +503,15 @@ export async function supabaseRestUpdate(params: {
     return { ok: false, error: 'Supabase Worker credentials are not configured.' };
   }
 
+  const prefer = params.returnRepresentation ? 'return=representation' : 'return=minimal';
+
   const res = await fetchWithTimeout(
     `${url}/rest/v1/${encodeURIComponent(params.table)}?${params.filterQuery}`,
     {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
-        Prefer: 'return=minimal',
+        Prefer: prefer,
         apikey: apiKey,
         ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
       },
@@ -519,7 +522,16 @@ export async function supabaseRestUpdate(params: {
   if (!res.ok) {
     return { ok: false, error: await res.text() };
   }
-  return { ok: true };
+  let rows: Record<string, unknown>[] | undefined;
+  let affectedRows: number | undefined;
+  if (params.returnRepresentation) {
+    const raw = await res.json().catch(() => []);
+    if (Array.isArray(raw)) {
+      rows = raw as Record<string, unknown>[];
+      affectedRows = rows.length;
+    }
+  }
+  return { ok: true, rows, affectedRows };
 }
 
 export async function supabaseRestDelete(params: {
