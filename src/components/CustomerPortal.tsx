@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Heart, LogOut, Package, Save, ShieldCheck, User as UserIcon } from 'lucide-react';
+import { Download, Heart, LogOut, Package, Save, ShieldCheck, User as UserIcon } from 'lucide-react';
 import {
   formatBDT,
   resolveColorHex,
@@ -14,7 +14,11 @@ import {
   signUpWithSupabaseEmailPassword,
   type AppAuthUser,
 } from '../lib/supabaseClient';
-import { isLocalMockModeEnabled, updateCustomerProfile } from '../lib/supabaseService';
+import {
+  downloadOrderInvoicePdf,
+  isLocalMockModeEnabled,
+  updateCustomerProfile,
+} from '../lib/supabaseService';
 import { t } from '../lib/i18n';
 // TODO: REMOVE BEFORE PRODUCTION
 import { setMockSessionRole } from '../lib/mockStore';
@@ -60,6 +64,8 @@ export function CustomerPortal({
   const [editAddress, setEditAddress] = useState(customer?.defaultAddress || '');
   const [profileNotice, setProfileNotice] = useState('');
   const [savingProfile, setSavingProfile] = useState(false);
+  const [downloadingOrderNum, setDownloadingOrderNum] = useState<string | null>(null);
+  const [invoiceError, setInvoiceError] = useState('');
 
   useEffect(() => {
     if (customer) {
@@ -317,6 +323,12 @@ export function CustomerPortal({
               </span>
             </div>
 
+            {invoiceError && (
+              <div className="p-3 rounded-lg bg-red-50 border border-red-300 text-xs text-red-800">
+                {invoiceError}
+              </div>
+            )}
+
             {customerOrders.length === 0 ? (
               <div className="p-10 atelier-panel text-center text-sm text-[#5C574E]">
                 {lang === 'bn'
@@ -369,13 +381,46 @@ export function CustomerPortal({
                         </div>
                       ))}
                     </div>
-                    <div className="flex items-center justify-between pt-3 border-t border-[#11110F]/10 text-sm">
+                    <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-[#11110F]/10 text-sm">
                       <span className="text-xs text-[#5C574E] uppercase font-mono-num">
                         {ord.paymentMethod} ({ord.paymentVerificationStatus || 'pending'})
                       </span>
-                      <span className="font-mono-num text-base font-semibold text-[#11110F]">
-                        {formatBDT(ord.totalBDT, lang)}
-                      </span>
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          disabled={downloadingOrderNum === ord.orderNumber}
+                          onClick={() => {
+                            setDownloadingOrderNum(ord.orderNumber);
+                            setInvoiceError('');
+                            void downloadOrderInvoicePdf({
+                              orderNumber: ord.orderNumber,
+                              phone: ord.customerPhone || customer.phone,
+                              mockOrder: ord,
+                            })
+                              .catch((err) =>
+                                setInvoiceError(
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Unable to download PDF invoice.'
+                                )
+                              )
+                              .finally(() => setDownloadingOrderNum(null));
+                          }}
+                          className="atelier-btn-secondary px-3 py-1.5 text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
+                        >
+                          <Download className="w-3.5 h-3.5 text-[#8F6E2C]" />
+                          <span>
+                            {downloadingOrderNum === ord.orderNumber
+                              ? '...'
+                              : lang === 'bn'
+                                ? 'PDF ইনভয়েস'
+                                : 'PDF Invoice'}
+                          </span>
+                        </button>
+                        <span className="font-mono-num text-base font-semibold text-[#11110F]">
+                          {formatBDT(ord.totalBDT, lang)}
+                        </span>
+                      </div>
                     </div>
                   </div>
                 ))}

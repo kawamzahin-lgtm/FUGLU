@@ -32,6 +32,7 @@ import {
   getTotalProductStock,
   isColorInStock,
   isCosmeticsCategory,
+  isValidPublicHttpUrl,
   type CartItem,
   type Category,
   type CustomerPublic,
@@ -40,12 +41,14 @@ import {
   type Product,
   type PromoPage,
   type SiteCMSConfig,
+  type TrackingConfig,
 } from './lib/commerce';
 import {
   DEFAULT_CATEGORIES,
   DEFAULT_CMS,
   DEFAULT_PRODUCTS,
   DEFAULT_PROMO_PAGES,
+  DEFAULT_TRACKING,
 } from './lib/defaultSeed';
 import {
   signOutSupabase,
@@ -97,7 +100,14 @@ const ProductDetailModal = lazy(() =>
   import('./components/ProductDetailModal').then((m) => ({ default: m.ProductDetailModal }))
 );
 import { t } from './lib/i18n';
-import { initClientTrackingScripts, trackStoreEvent } from './lib/metaTracking';
+import {
+  getTrackingConsent,
+  initClientTrackingScripts,
+  setTrackingConsent,
+  trackStoreEvent,
+  type TrackingConsentMode,
+} from './lib/metaTracking';
+import { buildJsonLdGraphs, buildRouteSeo, type SeoRoute } from './lib/seo';
 
 type ActiveRoute =
   | 'home'
@@ -113,7 +123,8 @@ type ActiveRoute =
   | 'terms'
   | 'track'
   | 'account'
-  | 'admin';
+  | 'admin'
+  | 'not_found';
 
 type SortOption = 'featured' | 'newest' | 'price_asc' | 'price_desc';
 
@@ -122,7 +133,7 @@ const WISHLIST_STORAGE_KEY = 'fuglu_wishlist_v1';
 const VISITOR_ID_KEY = 'fuglu_visitor_v1';
 const SESSION_ID_KEY = 'fuglu_session_v1';
 
-const ROUTE_PATHS: Record<ActiveRoute, string> = {
+const ROUTE_PATHS: Record<Exclude<ActiveRoute, 'not_found'>, string> = {
   home: '/',
   shop: '/shop',
   promo: '/promo',
@@ -139,15 +150,28 @@ const ROUTE_PATHS: Record<ActiveRoute, string> = {
   admin: '/admin',
 };
 
-function parsePathname(pathname: string): { route: ActiveRoute; productSlug?: string } {
+function parsePathname(pathname: string): {
+  route: ActiveRoute;
+  productSlug?: string;
+  categorySlug?: string;
+} {
   const clean = pathname.replace(/\/+$/, '') || '/';
   if (clean.startsWith('/product/')) {
     return { route: 'shop', productSlug: decodeURIComponent(clean.slice('/product/'.length)) };
   }
+  if (clean.startsWith('/category/')) {
+    return { route: 'shop', categorySlug: decodeURIComponent(clean.slice('/category/'.length)) };
+  }
+  if (clean === '/promo' || clean.startsWith('/promo/')) {
+    return { route: 'promo' };
+  }
+  if (clean === '/admin/login') {
+    return { route: 'admin' };
+  }
   const match = (Object.entries(ROUTE_PATHS) as [ActiveRoute, string][]).find(
     ([, p]) => p === clean
   );
-  return { route: match ? match[0] : 'home' };
+  return { route: match ? match[0] : 'not_found' };
 }
 
 function getOrCreateAnalyticsIds(): { visitorId: string; sessionId: string; isNewSession: boolean } {
@@ -193,11 +217,18 @@ export default function App() {
   const [pendingProductSlug, setPendingProductSlug] = useState<string | undefined>(
     () => parsePathname(window.location.pathname).productSlug
   );
+  const [pendingCategorySlug, setPendingCategorySlug] = useState<string | undefined>(
+    () => parsePathname(window.location.pathname).categorySlug
+  );
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [showAnnouncement, setShowAnnouncement] = useState(true);
 
   // Storefront Data (Seed defaults immediately visible; Supabase Realtime takes over live)
   const [cms, setCms] = useState<SiteCMSConfig>(DEFAULT_CMS);
+  const [trackingConfig, setTrackingConfig] = useState<Partial<TrackingConfig>>(DEFAULT_TRACKING);
+  const [trackingConsent, setTrackingConsentState] = useState<TrackingConsentMode>(() =>
+    getTrackingConsent()
+  );
   const [previewCmsDraft, setPreviewCmsDraft] = useState<SiteCMSConfig | null>(null);
   const [agentBEnabled, setAgentBEnabled] = useState(true);
   const [categories, setCategories] = useState<Category[]>(DEFAULT_CATEGORIES);
@@ -263,6 +294,20 @@ export default function App() {
     function handlePopState() {
       const parsed = parsePathname(window.location.pathname);
       setRoute(parsed.route);
+      if (parsed.categorySlug) {
+        const matchedCat = categories.find(
+          (c) => c.slug === parsed.categorySlug && c.isActive !== false
+        );
+        if (matchedCat) {
+          setSelectedCategoryId(matchedCat.id);
+          setSelectedSubcategoryId('all');
+        } else {
+          setRoute('not_found');
+        }
+      } else if (parsed.route === 'shop' && !parsed.productSlug) {
+        setSelectedCategoryId('all');
+        setSelectedSubcategoryId('all');
+      }
       if (parsed.productSlug) {
         const matched = products.find((p) => p.slug === parsed.productSlug);
         setActiveProduct(matched || null);
@@ -272,7 +317,7 @@ export default function App() {
     }
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
-  }, [products]);
+  }, [products, categories]);
 
   // Live Supabase public storefront subscription + lightweight product_stock deltas
   useEffect(() => {
@@ -282,6 +327,7 @@ export default function App() {
       onPromoPages: (promos) => setPromoPages(promos),
       onCms: (nextCms, trackingPublic, nextAgentBEnabled) => {
         setCms(nextCms);
+        setTrackingConfig(trackingPublic);
         setAgentBEnabled(nextAgentBEnabled);
         initClientTrackingScripts(trackingPublic);
       },
@@ -307,7 +353,10 @@ export default function App() {
   // First-Party Analytics session_start & page_view recording
   useEffect(() => {
     const { visitorId, sessionId, isNewSession } = getOrCreateAnalyticsIds();
-    const path = ROUTE_PATHS[route] || '/';
+    const path =
+      route === 'not_found'
+        ? window.location.pathname || '/404'
+        : ROUTE_PATHS[route] || '/';
     if (isNewSession) {
       void recordFirstPartyAnalyticsEvent({
         visitorId,
@@ -331,6 +380,7 @@ export default function App() {
       setProducts(mockState.products.filter((p) => p.isActive !== false));
       setPromoPages(mockState.promoPages.filter((p) => p.isPublished !== false));
       setCms(mockState.cms);
+      setTrackingConfig(mockState.tracking);
       setAgentBEnabled(mockState.agentConfig.agentB.enabled !== false);
     }
   }, []);
@@ -441,32 +491,135 @@ export default function App() {
   useEffect(() => {
     if (pendingProductSlug && products.length > 0) {
       const match = products.find((p) => p.slug === pendingProductSlug);
-      if (match) setActiveProduct(match);
+      if (match) {
+        setActiveProduct(match);
+      } else {
+        setRoute('not_found');
+      }
       setPendingProductSlug(undefined);
     }
   }, [pendingProductSlug, products]);
 
-  // Dynamic SEO page title sync (Always uses FUGLU / FUGLU COLLECTION in English)
+  // Open deep-linked /category/:slug once categories are available
   useEffect(() => {
-    const base = activeCms.brandNameEn || 'FUGLU COLLECTION';
-    if (activeProduct) {
-      document.title =
-        activeProduct.seoTitle ||
-        `${lang === 'bn' ? activeProduct.titleBn : activeProduct.titleEn} | ${base}`;
-    } else if (route === 'admin') {
-      document.title = `CMS Studio | ${base}`;
-    } else if (route === 'wishlist') {
-      document.title = `Wishlist | ${base}`;
-    } else {
-      document.title = `${base} — ${activeCms.taglineEn || 'Elegance in Every Thread'}`;
+    if (pendingCategorySlug && categories.length > 0) {
+      const match = categories.find((c) => c.slug === pendingCategorySlug && c.isActive !== false);
+      if (match) {
+        setSelectedCategoryId(match.id);
+        setSelectedSubcategoryId('all');
+        setRoute('shop');
+      } else {
+        setRoute('not_found');
+      }
+      setPendingCategorySlug(undefined);
     }
-  }, [activeCms, lang, route, activeProduct]);
+  }, [pendingCategorySlug, categories]);
+
+  const activeCategoryForSeo = useMemo(
+    () =>
+      selectedCategoryId !== 'all'
+        ? categories.find((c) => c.id === selectedCategoryId) || null
+        : null,
+    [categories, selectedCategoryId]
+  );
+
+  // Dynamic SEO metadata, canonical URL, Search Console verification, and JSON-LD structured data
+  useEffect(() => {
+    const upsertMeta = (attr: 'name' | 'property', key: string, content: string) => {
+      let el = document.querySelector(`meta[${attr}="${key}"]`);
+      if (!content) {
+        el?.remove();
+        return;
+      }
+      if (!el) {
+        el = document.createElement('meta');
+        el.setAttribute(attr, key);
+        document.head.appendChild(el);
+      }
+      el.setAttribute('content', content);
+    };
+
+    const seoRoute: SeoRoute = activeProduct
+      ? 'product'
+      : route === 'shop' && activeCategoryForSeo
+        ? 'category'
+        : route;
+
+    const seo = buildRouteSeo({
+      route: seoRoute,
+      lang,
+      origin: window.location.origin,
+      pathname: window.location.pathname,
+      cms: activeCms,
+      activeProduct,
+      activePromo: route === 'promo' ? promoPages[0] || null : null,
+      activeCategory: activeCategoryForSeo,
+    });
+
+    document.title = seo.title;
+    upsertMeta('name', 'description', seo.description);
+    upsertMeta('name', 'robots', seo.robots);
+    upsertMeta('property', 'og:title', seo.title);
+    upsertMeta('property', 'og:description', seo.description);
+    upsertMeta('property', 'og:type', seo.ogType);
+    upsertMeta('property', 'og:url', seo.canonicalUrl);
+    if (seo.ogImage) upsertMeta('property', 'og:image', seo.ogImage);
+    upsertMeta('name', 'twitter:title', seo.title);
+    upsertMeta('name', 'twitter:description', seo.description);
+    if (seo.ogImage) upsertMeta('name', 'twitter:image', seo.ogImage);
+    upsertMeta(
+      'name',
+      'google-site-verification',
+      (trackingConfig.googleSiteVerification || '').trim()
+    );
+
+    let canonical = document.querySelector('link[rel="canonical"]');
+    if (!canonical) {
+      canonical = document.createElement('link');
+      canonical.setAttribute('rel', 'canonical');
+      document.head.appendChild(canonical);
+    }
+    canonical.setAttribute('href', seo.canonicalUrl);
+
+    const graphs = buildJsonLdGraphs({
+      origin: window.location.origin,
+      cms: activeCms,
+      categories,
+      activeProduct,
+      activeCategory: activeCategoryForSeo,
+      route: seoRoute,
+    });
+    let ldScript = document.getElementById('fuglu-jsonld') as HTMLScriptElement | null;
+    if (!ldScript) {
+      ldScript = document.createElement('script');
+      ldScript.id = 'fuglu-jsonld';
+      ldScript.type = 'application/ld+json';
+      document.head.appendChild(ldScript);
+    }
+    ldScript.textContent = JSON.stringify(graphs);
+  }, [activeCms, lang, route, activeProduct, activeCategoryForSeo, promoPages, categories, trackingConfig]);
+
+  // Debounced Search event tracking on Shop catalog queries
+  useEffect(() => {
+    if (route !== 'shop') return;
+    const trimmed = searchQuery.trim();
+    if (trimmed.length < 2) return;
+    const timer = window.setTimeout(() => {
+      void trackStoreEvent({
+        eventName: 'Search',
+        searchQuery: trimmed.slice(0, 100),
+        contentName: trimmed.slice(0, 100),
+        externalId: authUser?.uid,
+      });
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [route, searchQuery, authUser?.uid]);
 
   function navigateTo(next: ActiveRoute, pushUrl = true) {
     setRoute(next);
     setMobileMenuOpen(false);
     setActiveProduct(null);
-    if (pushUrl) {
+    if (pushUrl && next !== 'not_found') {
       const targetPath = ROUTE_PATHS[next] || '/';
       if (window.location.pathname !== targetPath) {
         window.history.pushState({ route: next }, '', targetPath);
@@ -496,9 +649,14 @@ export default function App() {
   function handleCloseProduct() {
     setActiveProduct(null);
     setModalInitialColor(undefined);
-    const backPath = ROUTE_PATHS[route] || '/';
+    const backPath =
+      route === 'not_found'
+        ? '/shop'
+        : route === 'shop' && activeCategoryForSeo?.slug
+          ? `/category/${encodeURIComponent(activeCategoryForSeo.slug)}`
+          : ROUTE_PATHS[route] || '/';
     if (window.location.pathname.startsWith('/product/')) {
-      window.history.pushState({ route }, '', backPath);
+      window.history.pushState({ route: route === 'not_found' ? 'shop' : route }, '', backPath);
     }
   }
 
@@ -828,7 +986,14 @@ export default function App() {
     setSelectedCategoryId(categoryId);
     setSelectedSubcategoryId(subcategoryId);
     setSelectedSize('all');
-    navigateTo('shop');
+    const matchedCat = categoryId === 'all' ? null : categoryMap.get(categoryId);
+    navigateTo('shop', false);
+    const targetPath = matchedCat?.slug
+      ? `/category/${encodeURIComponent(matchedCat.slug)}`
+      : '/shop';
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({ route: 'shop', categoryId }, '', targetPath);
+    }
   }
 
   return (
@@ -1624,6 +1789,9 @@ export default function App() {
                     onClick={() => {
                       setSelectedCategoryId('all');
                       setSelectedSubcategoryId('all');
+                      if (window.location.pathname !== '/shop') {
+                        window.history.pushState({ route: 'shop' }, '', '/shop');
+                      }
                     }}
                     className={`px-4 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                       selectedCategoryId === 'all'
@@ -1641,6 +1809,12 @@ export default function App() {
                         setSelectedCategoryId(c.id);
                         setSelectedSubcategoryId('all');
                         if (c.id !== 'cat-footwear') setSelectedSize('all');
+                        const targetPath = c.slug
+                          ? `/category/${encodeURIComponent(c.slug)}`
+                          : '/shop';
+                        if (window.location.pathname !== targetPath) {
+                          window.history.pushState({ route: 'shop', categoryId: c.id }, '', targetPath);
+                        }
                       }}
                       className={`px-4 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                         selectedCategoryId === c.id
@@ -2177,6 +2351,37 @@ export default function App() {
                 }}
               />
             )}
+            {route === 'not_found' && (
+              <section className="max-w-3xl mx-auto px-6 py-24 text-center space-y-6">
+                <div className="text-[11px] uppercase tracking-[0.22em] text-[#8F6E2C] font-sans-ui font-semibold">
+                  FUGLU COLLECTION · 404
+                </div>
+                <h1 className="font-display text-3xl sm:text-5xl font-semibold text-[#11110F]">
+                  {lang === 'bn' ? 'পৃষ্ঠাটি খুঁজে পাওয়া যায়নি' : 'Page Not Found'}
+                </h1>
+                <p className="text-sm text-[#5A5750] max-w-md mx-auto leading-relaxed">
+                  {lang === 'bn'
+                    ? 'আপনি যে লিংকটি খুঁজছেন তা সরানো হয়েছে বা সঠিক নয়। অনুগ্রহ করে হোমপেইজ অথবা ক্যাটালগ থেকে আপনার পছন্দের পণ্য দেখুন।'
+                    : 'The page or piece you requested could not be found. Return to the boutique home or explore our active catalog.'}
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => navigateTo('home')}
+                    className="atelier-btn-primary px-6 py-3 text-sm"
+                  >
+                    {t(lang, 'navHome')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigateTo('shop')}
+                    className="atelier-btn-secondary px-6 py-3 text-sm"
+                  >
+                    {t(lang, 'navShop')}
+                  </button>
+                </div>
+              </section>
+            )}
           </Suspense>
         </main>
 
@@ -2205,21 +2410,21 @@ export default function App() {
                 {lang === 'bn' ? activeCms.footerTaglineBn : activeCms.footerTaglineEn}
               </p>
               <div className="flex flex-wrap items-center gap-5 pt-1 text-xs text-[#C8A45D]">
-                {activeCms.socialLinks.facebookUrl && (
+                {isValidPublicHttpUrl(activeCms.socialLinks.facebookUrl) && (
                   <a
                     href={activeCms.socialLinks.facebookUrl}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="hover:text-[#D7B673] hover:underline transition-colors"
                   >
                     Facebook
                   </a>
                 )}
-                {activeCms.socialLinks.instagramUrl && (
+                {isValidPublicHttpUrl(activeCms.socialLinks.instagramUrl) && (
                   <a
                     href={activeCms.socialLinks.instagramUrl}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="hover:text-[#D7B673] hover:underline transition-colors"
                   >
                     Instagram
@@ -2229,7 +2434,7 @@ export default function App() {
                   <a
                     href={`https://wa.me/${activeCms.socialLinks.whatsappNumber.replace(/[^0-9]/g, '')}`}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="hover:text-[#D7B673] hover:underline transition-colors"
                   >
                     WhatsApp
@@ -2333,10 +2538,28 @@ export default function App() {
           </div>
 
           <div className="border-t border-[#F3EEE3]/10 px-6 py-5 max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-4 text-xs text-[#B7B0A4]">
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <span>
                 © {new Date().getFullYear()} FUGLU COLLECTION · Elegance in Every Thread
               </span>
+              <span className="text-[#F3EEE3]/20" aria-hidden="true">·</span>
+              <button
+                type="button"
+                onClick={() => {
+                  const next: TrackingConsentMode =
+                    trackingConsent === 'granted' ? 'essential' : 'granted';
+                  setTrackingConsent(next);
+                  setTrackingConsentState(next);
+                  if (next === 'granted') {
+                    initClientTrackingScripts(trackingConfig);
+                  }
+                }}
+                className="text-[11px] text-[#B7B0A4]/80 hover:text-[#C8A45D] transition-colors"
+              >
+                {lang === 'bn'
+                  ? `কুকি পছন্দ: ${trackingConsent === 'granted' ? 'স্ট্যান্ডার্ড' : 'শুধুমাত্র আবশ্যক'}`
+                  : `Privacy: ${trackingConsent === 'granted' ? 'Standard Analytics' : 'Essential Only'}`}
+              </button>
               <span className="text-[#F3EEE3]/20" aria-hidden="true">·</span>
               <a
                 href="/admin/login"

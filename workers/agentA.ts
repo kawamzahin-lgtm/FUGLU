@@ -2,6 +2,7 @@ import { GoogleGenAI, Type } from '@google/genai';
 import {
   HIGH_RISK_AGENT_TOOLS,
   isAgentToolAuthorized,
+  isValidPublicHttpUrl,
   type AgentPermissionKey,
   type AgentPlatformConfig,
 } from '../src/lib/commerce';
@@ -24,8 +25,8 @@ import { purgeStorefrontCaches } from './cacheHelper';
 // TODO: REMOVE BEFORE PRODUCTION
 import { buildMockAgentAResponse } from './mockFallback';
 
-const PRIMARY_MODEL = 'gemini-2.5-flash';
-const FALLBACK_MODEL = 'gemini-2.5-flash-lite';
+const PRIMARY_MODEL = 'gemini-4-hydrogen';
+const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 
 function buildAi(env: WorkerEnv) {
   if (!env.GEMINI_API_KEY) {
@@ -37,10 +38,63 @@ function buildAi(env: WorkerEnv) {
   });
 }
 
-function isRateLimitError(err: unknown): boolean {
+function isFallbackEligibleError(err: unknown): boolean {
   if (!err) return false;
   const msg = err instanceof Error ? err.message : String(err);
-  return msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('Quota exceeded');
+  return (
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('Quota exceeded') ||
+    msg.includes('404') ||
+    msg.includes('NOT_FOUND') ||
+    msg.includes('not found')
+  );
+}
+
+const MAX_AGENT_IMAGE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_INLINE_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp']);
+
+export function validateAgentImageInput(params: {
+  imageBase64?: string;
+  imageUrl?: string;
+}):
+  | { ok: true; inlineData?: { mimeType: 'image/png' | 'image/jpeg' | 'image/webp'; data: string }; safeUrl?: string }
+  | { ok: false; error: string } {
+  const rawB64 = (params.imageBase64 || '').trim();
+  const rawUrl = (params.imageUrl || '').trim();
+  if (!rawB64 && !rawUrl) {
+    return { ok: false, error: 'Product image (imageBase64 or imageUrl) is required.' };
+  }
+  if (rawUrl) {
+    if (!isValidPublicHttpUrl(rawUrl)) {
+      return { ok: false, error: 'Image URL must be a valid public http(s) URL.' };
+    }
+    return { ok: true, safeUrl: rawUrl };
+  }
+
+  let mime: 'image/png' | 'image/jpeg' | 'image/webp' = 'image/jpeg';
+  let payload = rawB64;
+  if (rawB64.startsWith('data:')) {
+    const match = /^data:([^;]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(rawB64);
+    if (!match) {
+      return { ok: false, error: 'Unsupported base64 image data URI format.' };
+    }
+    const declaredMime = match[1].toLowerCase().trim();
+    if (declaredMime === 'image/svg+xml' || !ALLOWED_INLINE_MIMES.has(declaredMime)) {
+      return { ok: false, error: 'Only PNG, JPEG, and WebP images are permitted (SVG is disallowed).' };
+    }
+    mime = declaredMime === 'image/jpg' ? 'image/jpeg' : (declaredMime as 'image/png' | 'image/jpeg' | 'image/webp');
+    payload = match[2].replace(/\s+/g, '');
+  } else {
+    payload = rawB64.replace(/\s+/g, '');
+  }
+
+  const approxBytes = Math.floor((payload.length * 3) / 4);
+  if (approxBytes === 0 || approxBytes > MAX_AGENT_IMAGE_BYTES) {
+    return { ok: false, error: 'Image size must be under 5 MB.' };
+  }
+
+  return { ok: true, inlineData: { mimeType: mime, data: payload } };
 }
 
 const COMMAND_PERMISSION_MAP: Record<string, AgentPermissionKey> = {
@@ -159,6 +213,7 @@ export async function handleAgentA(
     let primaryModel = env.GEMINI_MODEL || PRIMARY_MODEL;
 
     if (body.action === 'test_connection') {
+      let activeModel = primaryModel;
       let resp;
       try {
         resp = await withPromiseTimeout(
@@ -170,10 +225,11 @@ export async function handleAgentA(
           'Gemini Agent A test'
         );
       } catch (err) {
-        if (isRateLimitError(err)) {
+        if (isFallbackEligibleError(err)) {
+          activeModel = primaryModel !== PRIMARY_MODEL ? PRIMARY_MODEL : FALLBACK_MODEL;
           resp = await withPromiseTimeout(
             ai.models.generateContent({
-              model: FALLBACK_MODEL,
+              model: activeModel,
               contents: 'Respond with one concise sentence confirming Fuglu Collection Agent A is active on Gemini.',
             }),
             15000,
@@ -185,7 +241,7 @@ export async function handleAgentA(
       }
       return Response.json({
         ok: true,
-        model: primaryModel,
+        model: activeModel,
         text: resp.text || 'Agent A connected.',
       });
     }
@@ -198,25 +254,29 @@ export async function handleAgentA(
         );
       }
 
-      const imgBase64 = body.imageBase64;
-      const imgUrl = body.imageUrl;
-      if (!imgBase64 && !imgUrl) {
-        return Response.json({ error: 'Product image (imageBase64 or imageUrl) is required.' }, { status: 400 });
+      const imageCheck = validateAgentImageInput({
+        imageBase64: body.imageBase64,
+        imageUrl: body.imageUrl,
+      });
+      if (!imageCheck.ok) {
+        return Response.json({ error: imageCheck.error }, { status: 400 });
       }
 
-      const promptText = `Analyze this product image for Fuglu Collection (Bangladesh luxury boutique fashion: Unstitched Dresses/Three-Piece, Footwear, Cosmetics). Optional Price Hint: ${body.priceHint || 'Auto'}, Category Hint: ${body.categoryHint || 'Auto'}. Extract structured product data with attributes: title (titleEn & titleBn), short_description, long_description, category, color, pattern, material, style, and seo_tags.`;
+      const safePriceHint =
+        typeof body.priceHint === 'number' &&
+        Number.isFinite(body.priceHint) &&
+        body.priceHint >= 1 &&
+        body.priceHint <= 5_000_000
+          ? Math.round(body.priceHint)
+          : undefined;
 
-      let parts: any[] = [promptText];
-      if (imgBase64) {
-        const cleanBase64 = imgBase64.includes(',') ? imgBase64.split(',')[1] : imgBase64;
-        parts.push({
-          inlineData: {
-            mimeType: 'image/jpeg',
-            data: cleanBase64,
-          },
-        });
-      } else if (imgUrl) {
-        parts.push(`Image URL: ${imgUrl}`);
+      const promptText = `Analyze this product image for Fuglu Collection (Bangladesh luxury boutique fashion: Three Piece, Footwear, Cosmetics). Optional Price Hint: ${safePriceHint || 'Auto'}, Category Hint: ${(body.categoryHint || 'Auto').slice(0, 80)}. Extract structured product data with attributes: title (titleEn & titleBn), short_description, long_description, category, color, pattern, material, style, and seo_tags.`;
+
+      const parts: Array<string | { inlineData: { mimeType: string; data: string } }> = [promptText];
+      if (imageCheck.inlineData) {
+        parts.push({ inlineData: imageCheck.inlineData });
+      } else if (imageCheck.safeUrl) {
+        parts.push(`Image URL: ${imageCheck.safeUrl}`);
       }
 
       let resp;
@@ -267,10 +327,10 @@ export async function handleAgentA(
           'Gemini Agent A image analysis'
         );
       } catch (err) {
-        if (isRateLimitError(err)) {
+        if (isFallbackEligibleError(err)) {
           resp = await withPromiseTimeout(
             ai.models.generateContent({
-              model: FALLBACK_MODEL,
+              model: primaryModel !== PRIMARY_MODEL ? PRIMARY_MODEL : FALLBACK_MODEL,
               contents: parts,
               config: {
                 systemInstruction: 'You are Agent A, the Product Catalog Curator for Fuglu Collection. Analyze product imagery safely and return structured JSON matching the requested schema.',
@@ -338,8 +398,13 @@ export async function handleAgentA(
       const id = `prod-draft-${Date.now().toString(36)}`;
       const variantId = `v-draft-${Date.now().toString(36)}`;
       const sku = `FC-DFT-${Date.now().toString().slice(-4)}`;
-      const price = body.priceHint && body.priceHint > 0 ? body.priceHint : analyzed.suggestedPriceBDT || 4500;
-      const imageUrl = imgUrl || '/src/assets/images/fuglu_dress_emerald_1796247328962.jpg';
+      const rawAiPrice = Number(analyzed.suggestedPriceBDT);
+      const safeAiPrice =
+        Number.isFinite(rawAiPrice) && rawAiPrice >= 1 && rawAiPrice <= 5_000_000
+          ? Math.round(rawAiPrice)
+          : 4500;
+      const price = safePriceHint || safeAiPrice;
+      const imageUrl = imageCheck.safeUrl || '/src/assets/images/fuglu_dress_emerald_1796247328962.jpg';
 
       const draftRes = await supabaseRestUpsert({
         table: 'products',
@@ -454,10 +519,10 @@ export async function handleAgentA(
           'Gemini Agent A SEO'
         );
       } catch (err) {
-        if (isRateLimitError(err)) {
+        if (isFallbackEligibleError(err)) {
           resp = await withPromiseTimeout(
             ai.models.generateContent({
-              model: FALLBACK_MODEL,
+              model: primaryModel !== PRIMARY_MODEL ? PRIMARY_MODEL : FALLBACK_MODEL,
               contents: `Generate luxury boutique e-commerce product copy and SEO metadata for Fuglu Collection (Bangladesh luxury fashion: Unstitched Dress / Three-Piece, Footwear, Cosmetics). Category: ${body.categoryName || 'Boutique'}. Topic: "${topic}".`,
               config: {
                 systemInstruction: 'You are Agent A, the Luxury Editorial Merchandiser for Fuglu Collection. Return concise, authentic Bengali (Bangla script) and English copy without hype or fake discounts.',
@@ -574,10 +639,10 @@ export async function handleAgentA(
         'Gemini Agent A command'
       );
     } catch (err) {
-      if (isRateLimitError(err)) {
+      if (isFallbackEligibleError(err)) {
         cmdResp = await withPromiseTimeout(
           ai.models.generateContent({
-            model: FALLBACK_MODEL,
+            model: primaryModel !== PRIMARY_MODEL ? PRIMARY_MODEL : FALLBACK_MODEL,
             contents: `Admin instruction: "${instruction}"\nCategories: ${JSON.stringify(catContext)}\nCurrent Products: ${JSON.stringify(catalogContext)}`,
             config: {
               systemInstruction: 'You are Agent A (Fuglu Collection Admin CMS Operator). Map the admin instruction strictly into one structured command. Never invent product IDs that do not exist when updating/deleting. Use BDT currency.',

@@ -973,6 +973,7 @@ export const DEFAULT_TRACKING: TrackingConfig = {
   tiktokPixelId: '',
   tiktokAdsEnabled: false,
   ga4MeasurementId: '',
+  googleSiteVerification: '',
 };
 
 export const DEFAULT_AGENT_CONFIG: AgentPlatformConfig = {

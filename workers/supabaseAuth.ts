@@ -4,8 +4,13 @@ import {
   normalizeHostname,
 } from '../src/lib/mockAccess';
 
+export interface CloudflareRateLimitBinding {
+  limit(opts: { key: string }): Promise<{ success: boolean }>;
+}
+
 export interface WorkerEnv {
   ENVIRONMENT?: string;
+  APP_URL?: string;
   GEMINI_API_KEY?: string;
   SUPABASE_URL?: string;
   SUPABASE_ANON_KEY?: string;
@@ -17,6 +22,14 @@ export interface WorkerEnv {
   GEMINI_MODEL?: string;
   TURNSTILE_SECRET_KEY?: string;
   APPROVED_PREVIEW_HOSTS?: string;
+  SSLCZ_STORE_ID?: string;
+  SSLCZ_STORE_PASSWD?: string;
+  SSLCZ_SANDBOX?: string;
+  RESEND_API_KEY?: string;
+  POSTMARK_SERVER_TOKEN?: string;
+  EMAIL_WEBHOOK_URL?: string;
+  EMAIL_FROM?: string;
+  RATE_LIMITER?: CloudflareRateLimitBinding;
   // TODO: REMOVE BEFORE PRODUCTION
   ENABLE_MOCK_FALLBACK?: string;
 }
@@ -592,3 +605,79 @@ export async function supabaseServiceRpc<T>(
     };
   }
 }
+
+export async function verifyAdminRole(
+  user: VerifiedSupabaseUser,
+  env: WorkerEnv,
+  requestHost?: string
+): Promise<'super_admin' | 'admin' | null> {
+  if (!user.emailVerified) return null;
+  if (isMockFallbackAllowed(env, requestHost) && user.accessToken === 'mock-admin-token') {
+    return 'super_admin';
+  }
+  const { url, anonKey, serviceKey } = getSupabaseConfig(env);
+  const apiKey = serviceKey || anonKey;
+  const bearer = serviceKey || user.accessToken;
+  if (!url || !apiKey) return null;
+
+  const res = await fetchWithIdempotentRetry(
+    `${url}/rest/v1/admins?uid=eq.${encodeURIComponent(user.uid)}&select=uid,role&limit=1`,
+    {
+      headers: {
+        apikey: apiKey,
+        Authorization: `Bearer ${bearer}`,
+      },
+    },
+    6000,
+    1
+  ).catch(() => null);
+  if (!res || !res.ok) return null;
+  const rows = (await res.json().catch(() => [])) as Array<{ role?: string }>;
+  const role = rows[0]?.role;
+  return role === 'super_admin' || role === 'admin' ? role : null;
+}
+
+export async function uploadBinaryToSupabaseStorage(params: {
+  bucket: string;
+  objectPath: string;
+  bytes: Uint8Array;
+  contentType: string;
+  env: WorkerEnv;
+}): Promise<{ ok: true; publicUrl: string } | { ok: false; error: string }> {
+  const { url, serviceKey } = getSupabaseConfig(params.env);
+  if (!url || !serviceKey) {
+    return {
+      ok: false,
+      error: 'Media uploads require SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY on server.',
+    };
+  }
+  const cleanPath = params.objectPath
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  const res = await fetchWithTimeout(
+    `${url}/storage/v1/object/${encodeURIComponent(params.bucket)}/${cleanPath}`,
+    {
+      method: 'POST',
+      headers: {
+        apikey: serviceKey,
+        Authorization: `Bearer ${serviceKey}`,
+        'Content-Type': params.contentType,
+        'x-upsert': 'false',
+        'cache-control': '31536000',
+      },
+      body: params.bytes as unknown as BodyInit,
+    },
+    15000
+  ).catch(() => null);
+
+  if (!res || !res.ok) {
+    const txt = res ? await res.text().catch(() => '') : '';
+    return { ok: false, error: txt || 'Failed to store uploaded file in storage bucket.' };
+  }
+  return {
+    ok: true,
+    publicUrl: `${url}/storage/v1/object/public/${encodeURIComponent(params.bucket)}/${cleanPath}`,
+  };
+}
+

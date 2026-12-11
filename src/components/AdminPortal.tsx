@@ -11,10 +11,12 @@ import {
   History,
   LayoutDashboard,
   LogOut,
+  Mail,
   Package,
   Plus,
   Printer,
   RotateCcw,
+  SearchCheck,
   Settings,
   ShieldAlert,
   ShieldCheck,
@@ -22,17 +24,21 @@ import {
   Tag,
   Trash2,
   Upload,
+  Users,
 } from 'lucide-react';
 import {
   formatBDT,
   getDescendantCategoryIds,
   getTotalProductStock,
+  type AdminAccountRecord,
   type AdminOrderAnalyticsReport,
+  type AdminRole,
   type AgentPlatformConfig,
   type AnalyticsTrafficSummary,
   type Category,
   type CmsVersionEntry,
   type CustomerPublic,
+  type EmailLogRecord,
   type FAQItem,
   type Language,
   type Order,
@@ -56,12 +62,19 @@ import {
   deleteProductInSupabase,
   deletePromoCodeInSupabase,
   deletePromoPageInSupabase,
+  downloadOrderInvoicePdf,
+  fetchAdminAccounts,
   fetchAdminAnalyticsReport,
   fetchAdminBootstrapData,
   fetchAdminCustomersPage,
+  fetchAdminEmailLogs,
   fetchAdminOrdersPage,
   fetchAdminTicketsPage,
+  fetchAllAdminCustomersForExport,
+  fetchAllAdminOrdersForExport,
+  fetchCurrentAdminRole,
   isLocalMockModeEnabled,
+  manageAdminAccount,
   saveAdminCms,
   saveAdminIntegrations,
   saveCategoryInSupabase,
@@ -81,11 +94,22 @@ import {
 } from '../lib/mockStore';
 import { uploadMediaToStorage } from '../lib/supabaseStorage';
 import { trackStoreEvent } from '../lib/metaTracking';
+import {
+  buildCustomersCsv,
+  buildOrdersCsv,
+  triggerCsvDownload,
+} from '../lib/csvExport';
 import { BrandLogoMark, SectionReveal } from './MotionPrimitives';
 import { OrderStatusTimeline } from './OrderStatusTimeline';
-import { AdminAgentSection, type GeneratedSeoPack } from './admin/AdminAgentSection';
+import {
+  AdminAgentSection,
+  type AnalyzedProductDraft,
+  type GeneratedSeoPack,
+} from './admin/AdminAgentSection';
 import { AdminAnalyticsSection } from './admin/AdminAnalyticsSection';
 import { AdminPaymentsSection } from './admin/AdminPaymentsSection';
+import { AdminRolesSection } from './admin/AdminRolesSection';
+import { AdminSeoSection } from './admin/AdminSeoSection';
 
 interface AdminPortalProps {
   lang: Language;
@@ -97,7 +121,17 @@ interface AdminPortalProps {
   onPreviewCmsDraft?: (draft: SiteCMSConfig) => void;
 }
 
-type AdminTab = 'orders' | 'analytics' | 'cms' | 'catalog' | 'promo' | 'payments' | 'tracking' | 'ai';
+type AdminTab =
+  | 'orders'
+  | 'analytics'
+  | 'cms'
+  | 'catalog'
+  | 'promo'
+  | 'payments'
+  | 'tracking'
+  | 'seo'
+  | 'admins'
+  | 'ai';
 
 const EMPTY_VARIANT = (): ProductVariant => ({
   id: `v-${Math.random().toString(36).slice(2, 7)}`,
@@ -191,6 +225,14 @@ export function AdminPortal({
   const [trafficSummary, setTrafficSummary] = useState<AnalyticsTrafficSummary>(EMPTY_TRAFFIC);
   const [orderAnalytics, setOrderAnalytics] = useState<AdminOrderAnalyticsReport | null>(null);
   const [loadingAnalytics, setLoadingAnalytics] = useState(false);
+  const [adminAccounts, setAdminAccounts] = useState<AdminAccountRecord[]>([]);
+  const [currentAdminRole, setCurrentAdminRole] = useState<AdminRole | null>(null);
+  const [loadingAdmins, setLoadingAdmins] = useState(false);
+  const [adminsBusy, setAdminsBusy] = useState(false);
+  const [exportingAllOrders, setExportingAllOrders] = useState(false);
+  const [exportingCustomers, setExportingCustomers] = useState(false);
+  const [emailLogs, setEmailLogs] = useState<EmailLogRecord[]>([]);
+  const [loadingEmailLogs, setLoadingEmailLogs] = useState(false);
 
   // Category create & inline edit
   const [newCatBn, setNewCatBn] = useState('');
@@ -278,7 +320,16 @@ export function AdminPortal({
       const monthStartIso = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0).toISOString();
       const todayEndIso = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).toISOString();
 
-      const [bootstrap, ordersRes, customersRes, ticketsRes, analyticsRes] = await Promise.all([
+      const [
+        bootstrap,
+        ordersRes,
+        customersRes,
+        ticketsRes,
+        analyticsRes,
+        roleRes,
+        adminsRes,
+        emailLogsRes,
+      ] = await Promise.all([
         fetchAdminBootstrapData(),
         fetchAdminOrdersPage({
           page: 1,
@@ -290,7 +341,13 @@ export function AdminPortal({
         fetchAdminCustomersPage({ page: 1, limit: 20, authToken: token }),
         fetchAdminTicketsPage({ page: 1, limit: 20, authToken: token }),
         fetchAdminAnalyticsReport({ fromIso: monthStartIso, toIso: todayEndIso, authToken: token }),
+        fetchCurrentAdminRole(authUser.uid).catch(() => null),
+        fetchAdminAccounts().catch(() => [] as AdminAccountRecord[]),
+        fetchAdminEmailLogs(25).catch(() => [] as EmailLogRecord[]),
       ]);
+      setCurrentAdminRole(roleRes);
+      setAdminAccounts(adminsRes);
+      setEmailLogs(emailLogsRes);
       setCms(bootstrap.cms);
       setCmsVersions(bootstrap.cmsVersions || []);
       setCategories(bootstrap.categories);
@@ -888,40 +945,86 @@ export function AdminPortal({
   }
 
   function handleExportOrdersCsv() {
-    const headers = [
-      'OrderNumber',
-      'CustomerName',
-      'Phone',
-      'City',
-      'PromoCode',
-      'DiscountBDT',
-      'PaymentMethod',
-      'PaymentVerification',
-      'Status',
-      'TotalBDT',
-      'CreatedAt',
-    ];
-    const rows = orders.map((o) => [
-      o.orderNumber,
-      `"${o.customerName.replace(/"/g, '""')}"`,
-      `"${o.customerPhone}"`,
-      `"${o.city.replace(/"/g, '""')}"`,
-      o.promoCode || '',
-      String(o.discountBDT || 0),
-      o.paymentMethod,
-      o.paymentVerificationStatus || 'pending_cod',
-      o.status,
-      String(o.totalBDT),
-      o.createdAt,
-    ]);
-    const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `fuglu-orders-${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    triggerCsvDownload(
+      `fuglu-orders-page-${ordersPage}-${new Date().toISOString().slice(0, 10)}.csv`,
+      buildOrdersCsv(orders)
+    );
+  }
+
+  async function handleExportAllOrdersCsv() {
+    if (!authUser || !isAdmin) return;
+    setExportingAllOrders(true);
+    try {
+      const allOrders = await fetchAllAdminOrdersForExport({
+        status: ordersStatusFilter,
+        search: ordersSearch,
+      });
+      triggerCsvDownload(
+        `fuglu-orders-all-${new Date().toISOString().slice(0, 10)}.csv`,
+        buildOrdersCsv(allOrders)
+      );
+      showNotice(`Exported ${allOrders.length} orders to CSV.`);
+    } catch (err) {
+      setErrorMsg(parseError(err));
+    } finally {
+      setExportingAllOrders(false);
+    }
+  }
+
+  async function handleExportCustomersCsv() {
+    if (!authUser || !isAdmin) return;
+    setExportingCustomers(true);
+    try {
+      const allCustomers = await fetchAllAdminCustomersForExport();
+      triggerCsvDownload(
+        `fuglu-customers-${new Date().toISOString().slice(0, 10)}.csv`,
+        buildCustomersCsv(allCustomers)
+      );
+      showNotice(`Exported ${allCustomers.length} customer records to CSV.`);
+    } catch (err) {
+      setErrorMsg(parseError(err));
+    } finally {
+      setExportingCustomers(false);
+    }
+  }
+
+  async function handleRefreshAdmins() {
+    setLoadingAdmins(true);
+    try {
+      const [roleRes, accountsRes] = await Promise.all([
+        authUser ? fetchCurrentAdminRole(authUser.uid) : Promise.resolve(null),
+        fetchAdminAccounts(),
+      ]);
+      setCurrentAdminRole(roleRes);
+      setAdminAccounts(accountsRes);
+    } catch (err) {
+      setErrorMsg(parseError(err));
+    } finally {
+      setLoadingAdmins(false);
+    }
+  }
+
+  async function handleManageAdminAccount(params: {
+    targetUid: string;
+    targetEmail: string;
+    role: AdminRole;
+    action: 'upsert' | 'delete';
+  }) {
+    setAdminsBusy(true);
+    setErrorMsg('');
+    try {
+      const updated = await manageAdminAccount(params);
+      setAdminAccounts(updated);
+      showNotice(
+        params.action === 'delete'
+          ? `Revoked admin access for ${params.targetEmail}.`
+          : `Saved role "${params.role}" for ${params.targetEmail}.`
+      );
+    } catch (err) {
+      setErrorMsg(parseError(err));
+    } finally {
+      setAdminsBusy(false);
+    }
   }
 
   // ---------- TRACKING & CLOUDFLARE WORKER AGENTS ----------
@@ -1087,6 +1190,96 @@ export function AdminPortal({
     setProdTagsText((pack.tags || []).join(', '));
     setActiveTab('catalog');
     showNotice('SEO pack pre-filled into the Product Form.');
+  }
+
+  function handleEditProductSeo(product: Product) {
+    startEditProduct(product);
+    setActiveTab('catalog');
+  }
+
+  async function handleAnalyzeProductImage(params: {
+    imageUrl?: string;
+    imageBase64?: string;
+    priceHint?: number;
+    categoryHint?: string;
+  }): Promise<AnalyzedProductDraft | null> {
+    setAiBusy(true);
+    setErrorMsg('');
+    try {
+      const data = await callAgentA({
+        action: 'analyze_product_image',
+        imageUrl: params.imageUrl,
+        imageBase64: params.imageBase64,
+        priceHint: params.priceHint,
+        categoryHint: params.categoryHint,
+        lang,
+      });
+      const raw = data.analyzedProduct as AnalyzedProductDraft | undefined;
+      if (!raw) return null;
+      const draft: AnalyzedProductDraft = {
+        ...raw,
+        imageUrl: params.imageUrl || '/src/assets/images/fuglu_dress_emerald_1796247328962.jpg',
+      };
+      if (isLocalMockModeEnabled() && isMockUserObject(authUser)) {
+        const lowerCat = (params.categoryHint || draft.category || '').toLowerCase();
+        const resolvedCatId = lowerCat.includes('shoe')
+          ? 'cat-shoes'
+          : lowerCat.includes('cosmetic')
+            ? 'cat-cosmetics'
+            : 'cat-unstitched';
+        await saveProductInSupabase({
+          categoryId: resolvedCatId,
+          slug: draft.titleEn.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, ''),
+          titleBn: draft.titleBn,
+          titleEn: draft.titleEn,
+          subtitleBn: draft.shortDescriptionBn,
+          subtitleEn: draft.shortDescriptionEn,
+          descriptionBn: draft.longDescriptionBn,
+          descriptionEn: draft.longDescriptionEn,
+          seoTitle: draft.titleEn,
+          seoDescription: draft.shortDescriptionEn,
+          tags: draft.seoTags || [],
+          colors: draft.color ? [draft.color] : undefined,
+          sku: `FC-DFT-${Date.now().toString().slice(-4)}`,
+          priceBDT: params.priceHint || draft.suggestedPriceBDT || 4200,
+          images: [draft.imageUrl || '/src/assets/images/fuglu_dress_emerald_1796247328962.jpg'],
+          variants: [EMPTY_VARIANT()],
+          featured: false,
+          isActive: false,
+        });
+      }
+      await loadDashboard();
+      showNotice(
+        lang === 'bn'
+          ? 'ছবি বিশ্লেষণ করে ড্রাফট প্রোডাক্ট সংরক্ষণ করা হয়েছে।'
+          : 'AI product draft created from image (saved as inactive draft).'
+      );
+      return draft;
+    } catch (err) {
+      setErrorMsg(parseError(err));
+      throw err;
+    } finally {
+      setAiBusy(false);
+    }
+  }
+
+  function handleApplyAnalyzedDraftToProductForm(draft: AnalyzedProductDraft) {
+    resetProductForm();
+    setProdTitleEn(draft.titleEn);
+    setProdTitleBn(draft.titleBn);
+    setProdSubEn(draft.shortDescriptionEn);
+    setProdSubBn(draft.shortDescriptionBn);
+    setProdDescEn(draft.longDescriptionEn);
+    setProdDescBn(draft.longDescriptionBn);
+    setProdSeoTitle(draft.titleEn);
+    setProdSeoDesc(draft.shortDescriptionEn);
+    setProdTagsText((draft.seoTags || []).join(', '));
+    setProdColorsText(draft.color || '');
+    if (draft.suggestedPriceBDT > 0) setProdPrice(draft.suggestedPriceBDT);
+    if (draft.imageUrl) setProdImages([draft.imageUrl]);
+    setProdIsActive(false);
+    setActiveTab('catalog');
+    showNotice('AI image draft loaded into Product Form.');
   }
 
   async function handleRenderPromoReel(product: Product) {
@@ -1364,8 +1557,19 @@ export function AdminPortal({
     },
     {
       id: 'tracking',
-      label: lang === 'bn' ? 'পিক্সেল ও CAPI' : 'Meta CAPI & GTM',
+      label: lang === 'bn' ? 'পিক্সেল, GA4 ও CAPI' : 'Tracking, GA4 & CAPI',
       icon: Activity,
+    },
+    {
+      id: 'seo',
+      label: lang === 'bn' ? 'SEO অডিট ও সাইটম্যাপ' : 'SEO & Search Console',
+      icon: SearchCheck,
+    },
+    {
+      id: 'admins',
+      label: lang === 'bn' ? 'অ্যাডমিন ভূমিকা ও RBAC' : 'Admin Roles & RBAC',
+      icon: Users,
+      count: adminAccounts.length || undefined,
     },
     {
       id: 'ai',
@@ -1376,7 +1580,7 @@ export function AdminPortal({
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-[#11110F]/12">
+      <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-[#11110F]/12 no-print">
         <div className="space-y-1">
           <div className="text-[11px] uppercase tracking-[0.2em] text-[#8F6E2C] font-sans-ui font-semibold">
             FUGLU COLLECTION · Supabase CMS & Cloudflare Workers
@@ -1440,7 +1644,7 @@ export function AdminPortal({
       )}
 
       {/* Mobile Tabs */}
-      <div className="lg:hidden flex overflow-x-auto gap-2 pb-2 border-b border-[#11110F]/10 no-scrollbar">
+      <div className="lg:hidden flex overflow-x-auto gap-2 pb-2 border-b border-[#11110F]/10 no-scrollbar no-print">
         {tabs.map((tab) => {
           const Icon = tab.icon;
           const active = activeTab === tab.id;
@@ -1472,7 +1676,7 @@ export function AdminPortal({
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-[248px_1fr] gap-7 items-start">
-        <aside className="hidden lg:block sticky top-24 space-y-4">
+        <aside className="hidden lg:block sticky top-24 space-y-4 no-print">
           <nav aria-label="Admin workspace navigation" className="atelier-panel p-2.5 space-y-1 atelier-card-shadow">
             {tabs.map((tab) => {
               const Icon = tab.icon;
@@ -1616,10 +1820,19 @@ export function AdminPortal({
                         <button
                           type="button"
                           onClick={handleExportOrdersCsv}
-                          className="atelier-btn-secondary px-3.5 py-2 text-xs inline-flex items-center gap-2"
+                          className="atelier-btn-secondary px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
                         >
                           <Download className="w-3.5 h-3.5 text-[#8F6E2C]" />
                           <span>Export Page CSV</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={exportingAllOrders}
+                          onClick={() => void handleExportAllOrdersCsv()}
+                          className="atelier-btn-secondary px-3 py-1.5 text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
+                        >
+                          <Download className="w-3.5 h-3.5 text-[#8F6E2C]" />
+                          <span>{exportingAllOrders ? 'Exporting...' : 'Export All CSV'}</span>
                         </button>
                       </div>
                     </div>
@@ -1670,11 +1883,14 @@ export function AdminPortal({
                                   className="atelier-input text-[11px] py-1 px-2.5 w-auto"
                                 >
                                   <option value="pending_cod">COD Upon Delivery</option>
+                                  <option value="awaiting_gateway">Awaiting Gateway</option>
                                   <option value="manual_unverified">Manual Unverified</option>
                                   <option value="gateway_not_integrated">
                                     Gateway Not Integrated
                                   </option>
                                   <option value="verified">Verified Paid</option>
+                                  <option value="failed">Payment Failed</option>
+                                  <option value="refunded">Refunded</option>
                                 </select>
                               </td>
                               <td className="px-4 py-3.5 text-right font-mono-num font-semibold text-[#11110F] whitespace-nowrap">
@@ -1742,12 +1958,26 @@ export function AdminPortal({
                   </div>
 
                   {inspectOrder && (
-                    <div className="atelier-panel border-[#C8A45D]/50 p-6 space-y-5 atelier-card-shadow">
+                    <div className="atelier-panel border-[#C8A45D]/50 p-6 space-y-5 atelier-card-shadow print-sheet-reset">
                       <div className="flex items-center justify-between border-b border-[#11110F]/10 pb-3">
                         <h3 className="font-display text-xl text-[#11110F]">
                           Invoice · <span className="font-mono-num">{inspectOrder.orderNumber}</span>
                         </h3>
-                        <div className="flex gap-2">
+                        <div className="flex gap-2 no-print">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void downloadOrderInvoicePdf({
+                                orderNumber: inspectOrder.orderNumber,
+                                mockOrder: inspectOrder,
+                                isAdmin: true,
+                              }).catch((err) => setErrorMsg(parseError(err)))
+                            }
+                            className="atelier-btn-secondary px-3.5 py-1.5 text-xs inline-flex items-center gap-1.5"
+                          >
+                            <Download className="w-3.5 h-3.5 text-[#8F6E2C]" />
+                            <span>Download PDF</span>
+                          </button>
                           <button
                             type="button"
                             onClick={() => window.print()}
@@ -1798,12 +2028,22 @@ export function AdminPortal({
 
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                     <div className="atelier-panel p-6 space-y-4">
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <h3 className="font-display text-xl font-semibold text-[#11110F]">
                           Customer Profiles ({customersTotal})
                         </h3>
-                        {customersTotal > 20 && (
-                          <div className="flex items-center gap-1.5 text-xs">
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={exportingCustomers}
+                            onClick={() => void handleExportCustomersCsv()}
+                            className="atelier-btn-secondary px-2.5 py-1 text-[11px] inline-flex items-center gap-1 disabled:opacity-50"
+                          >
+                            <Download className="w-3 h-3 text-[#8F6E2C]" />
+                            <span>{exportingCustomers ? 'Exporting...' : 'Export CSV'}</span>
+                          </button>
+                          {customersTotal > 20 && (
+                            <div className="flex items-center gap-1.5 text-xs">
                             <button
                               type="button"
                               disabled={customersPage <= 1}
@@ -1825,6 +2065,7 @@ export function AdminPortal({
                             </button>
                           </div>
                         )}
+                        </div>
                       </div>
                       {customers.length === 0 ? (
                         <p className="text-xs text-[#5A5750]">
@@ -1920,6 +2161,62 @@ export function AdminPortal({
                       )}
                     </div>
                   </div>
+
+                  {/* Transactional Email Delivery Logs */}
+                  <div className="atelier-panel p-6 space-y-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="font-display text-xl font-semibold text-[#11110F] flex items-center gap-2">
+                        <Mail className="w-4 h-4 text-[#8F6E2C]" />
+                        <span>Transactional Email Logs ({emailLogs.length})</span>
+                      </h3>
+                      <button
+                        type="button"
+                        disabled={loadingEmailLogs}
+                        onClick={() => {
+                          setLoadingEmailLogs(true);
+                          void fetchAdminEmailLogs(25)
+                            .then((logs) => setEmailLogs(logs))
+                            .catch((err) => setErrorMsg(parseError(err)))
+                            .finally(() => setLoadingEmailLogs(false));
+                        }}
+                        className="atelier-btn-secondary px-3 py-1.5 text-xs disabled:opacity-50"
+                      >
+                        {loadingEmailLogs ? 'Refreshing...' : 'Refresh Logs'}
+                      </button>
+                    </div>
+                    {emailLogs.length === 0 ? (
+                      <p className="text-xs text-[#5A5750]">
+                        No transactional emails recorded yet. Configure RESEND_API_KEY or POSTMARK_SERVER_TOKEN to send order confirmation emails.
+                      </p>
+                    ) : (
+                      <div className="divide-y divide-[#11110F]/10 text-xs max-h-64 overflow-y-auto pr-1">
+                        {emailLogs.map((log) => (
+                          <div key={log.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
+                            <div className="space-y-0.5 min-w-0">
+                              <div className="font-medium text-[#11110F] truncate">
+                                {log.template} · {log.recipient}
+                              </div>
+                              <div className="text-[11px] text-[#5A5750] truncate">
+                                Order: {log.orderNumber || '—'} · Provider: {log.provider}
+                                {log.lastError ? ` · ${log.lastError}` : ''}
+                              </div>
+                            </div>
+                            <span
+                              className={`px-2 py-0.5 rounded font-mono-num text-[10px] uppercase font-semibold ${
+                                log.status === 'sent'
+                                  ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                  : log.status === 'failed'
+                                    ? 'bg-red-50 text-red-700 border border-red-200'
+                                    : 'bg-amber-50 text-amber-800 border border-amber-200'
+                              }`}
+                            >
+                              {log.status}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -1933,7 +2230,9 @@ export function AdminPortal({
                   trafficSummary={trafficSummary}
                   orderAnalytics={orderAnalytics}
                   loadingAnalytics={loadingAnalytics}
+                  exportingAllOrders={exportingAllOrders}
                   onDateRangeChange={handleAnalyticsDateRangeChange}
+                  onExportAllOrders={handleExportAllOrdersCsv}
                 />
               )}
 
@@ -2010,7 +2309,7 @@ export function AdminPortal({
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
                         <div>
                           <label className="block text-xs text-[#5A5750] mb-1.5">
-                            Logo Image / SVG URL (Supabase Storage or Asset)
+                            Logo Image URL (PNG, JPEG, or WebP)
                           </label>
                           <input
                             value={cms.logoImageUrl}
@@ -2025,7 +2324,7 @@ export function AdminPortal({
                             <span>Upload Logo to Storage</span>
                             <input
                               type="file"
-                              accept="image/*,.svg"
+                              accept="image/png,image/jpeg,image/webp"
                               className="hidden"
                               onChange={(e: ChangeEvent<HTMLInputElement>) => {
                                 const f = e.target.files?.[0];
@@ -2176,7 +2475,7 @@ export function AdminPortal({
                             <span>Upload</span>
                             <input
                               type="file"
-                              accept="image/*"
+                              accept="image/png,image/jpeg,image/webp"
                               className="hidden"
                               onChange={(e: ChangeEvent<HTMLInputElement>) => {
                                 const f = e.target.files?.[0];
@@ -2906,7 +3205,7 @@ export function AdminPortal({
                           Upload
                           <input
                             type="file"
-                            accept="image/*"
+                            accept="image/png,image/jpeg,image/webp"
                             className="hidden"
                             onChange={(e) => {
                               const f = e.target.files?.[0];
@@ -3224,7 +3523,7 @@ export function AdminPortal({
                             Upload
                             <input
                               type="file"
-                              accept="image/*"
+                              accept="image/png,image/jpeg,image/webp"
                               className="hidden"
                               onChange={(e) => {
                                 const f = e.target.files?.[0];
@@ -3752,16 +4051,54 @@ export function AdminPortal({
                     className="xl:col-span-6 atelier-panel p-6 space-y-4"
                   >
                     <h2 className="font-display text-xl font-semibold text-[#11110F]">
-                      Google Tag Manager, Meta Pixel & Server-Side CAPI
+                      GA4, GTM, Stape sGTM, Meta CAPI & TikTok Pixel
                     </h2>
                     <p className="text-xs text-[#5A5750] leading-relaxed">
-                      Public Pixel/GTM IDs sync automatically to storefront scripts. Your{' '}
-                      <span className="font-mono-num text-[#8F6E2C]">META_CAPI_ACCESS_TOKEN</span> and{' '}
-                      <span className="font-mono-num text-[#8F6E2C]">META_PIXEL_ID</span> live securely
-                      inside Cloudflare Worker Secrets for SHA-256 PII hashed relay at{' '}
+                      Public Pixel/GA4/GTM IDs sync automatically to storefront scripts and respect
+                      customer Privacy preferences (Essential Only & GPC). Server-side tokens remain
+                      exclusively in Cloudflare Worker Secrets for SHA-256 PII relay at{' '}
                       <span className="font-mono-num text-[#11110F]">/api/tracking/meta-capi</span>.
                     </p>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-xs text-[#5A5750] mb-1.5">
+                          GA4 Measurement ID (G-XXXX)
+                        </label>
+                        <input
+                          value={tracking.ga4MeasurementId}
+                          onChange={(e) =>
+                            setTracking({ ...tracking, ga4MeasurementId: e.target.value })
+                          }
+                          placeholder="G-XXXXXXXXXX"
+                          className="atelier-input text-xs py-2 font-mono-num"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#5A5750] mb-1.5">
+                          GTM Container ID (GTM-XXXX)
+                        </label>
+                        <input
+                          value={tracking.gtmContainerId}
+                          onChange={(e) =>
+                            setTracking({ ...tracking, gtmContainerId: e.target.value })
+                          }
+                          placeholder="GTM-XXXXXXX"
+                          className="atelier-input text-xs py-2 font-mono-num"
+                        />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <label className="block text-xs text-[#5A5750] mb-1.5">
+                          Stape sGTM Server URL (HTTPS custom tagging subdomain)
+                        </label>
+                        <input
+                          value={tracking.stapeServerUrl}
+                          onChange={(e) =>
+                            setTracking({ ...tracking, stapeServerUrl: e.target.value })
+                          }
+                          placeholder="https://sgtm.yourdomain.com"
+                          className="atelier-input text-xs py-2 font-mono-num"
+                        />
+                      </div>
                       <div>
                         <label className="block text-xs text-[#5A5750] mb-1.5">
                           Meta Business ID
@@ -3788,18 +4125,6 @@ export function AdminPortal({
                       </div>
                       <div>
                         <label className="block text-xs text-[#5A5750] mb-1.5">
-                          GTM Container ID (GTM-XXXX)
-                        </label>
-                        <input
-                          value={tracking.gtmContainerId}
-                          onChange={(e) =>
-                            setTracking({ ...tracking, gtmContainerId: e.target.value })
-                          }
-                          className="atelier-input text-xs py-2 font-mono-num"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#5A5750] mb-1.5">
                           TikTok Pixel ID
                         </label>
                         <input
@@ -3810,18 +4135,44 @@ export function AdminPortal({
                           className="atelier-input text-xs py-2 font-mono-num"
                         />
                       </div>
+                      <div>
+                        <label className="block text-xs text-[#5A5750] mb-1.5">
+                          Search Console Verification Token
+                        </label>
+                        <input
+                          value={tracking.googleSiteVerification || ''}
+                          onChange={(e) =>
+                            setTracking({ ...tracking, googleSiteVerification: e.target.value })
+                          }
+                          placeholder="google-site-verification content"
+                          className="atelier-input text-xs py-2 font-mono-num"
+                        />
+                      </div>
                     </div>
-                    <label className="flex items-center gap-2 text-xs text-[#11110F] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={tracking.metaCapiEnabled}
-                        onChange={(e) =>
-                          setTracking({ ...tracking, metaCapiEnabled: e.target.checked })
-                        }
-                        className="accent-[#C8A45D]"
-                      />
-                      <span>Enable Meta Server-Side Conversion API (CAPI) Deduplication</span>
-                    </label>
+                    <div className="space-y-2 pt-1">
+                      <label className="flex items-center gap-2 text-xs text-[#11110F] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={tracking.metaCapiEnabled}
+                          onChange={(e) =>
+                            setTracking({ ...tracking, metaCapiEnabled: e.target.checked })
+                          }
+                          className="accent-[#C8A45D]"
+                        />
+                        <span>Enable Meta Server-Side Conversion API (CAPI) Deduplication</span>
+                      </label>
+                      <label className="flex items-center gap-2 text-xs text-[#11110F] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={tracking.tiktokAdsEnabled}
+                          onChange={(e) =>
+                            setTracking({ ...tracking, tiktokAdsEnabled: e.target.checked })
+                          }
+                          className="accent-[#C8A45D]"
+                        />
+                        <span>Enable TikTok Pixel Browser Events</span>
+                      </label>
+                    </div>
                     <button type="submit" className="atelier-btn-primary px-5 py-2.5 text-xs">
                       Save Tracking Settings
                     </button>
@@ -3841,9 +4192,9 @@ export function AdminPortal({
                       </button>
                     </div>
                     <p className="text-xs text-[#5A5750] leading-relaxed">
-                      Every ViewContent, AddToCart, InitiateCheckout, and Purchase event fires
-                      with a shared <span className="font-mono-num text-[#8F6E2C]">event_id</span>{' '}
-                      across GTM dataLayer, Meta Pixel, and Cloudflare Worker Meta CAPI.
+                      Every ViewContent, AddToCart, InitiateCheckout, Search, Lead, and Purchase
+                      event fires with a shared <span className="font-mono-num text-[#8F6E2C]">event_id</span>{' '}
+                      across GTM dataLayer, GA4, Meta Pixel, TikTok Pixel, and Cloudflare Worker Meta CAPI.
                     </p>
                     {capiTestOutput && (
                       <pre className="p-4 rounded-lg bg-[#11110F] border border-[#C8A45D]/30 text-xs font-mono-num text-[#F3EEE3] whitespace-pre-wrap overflow-x-auto">
@@ -3854,7 +4205,36 @@ export function AdminPortal({
                 </div>
               )}
 
-              {/* TAB 8: AGENT A & B STUDIO */}
+              {/* TAB 8: SEO AUDIT & SEARCH CONSOLE */}
+              {activeTab === 'seo' && cms && tracking && (
+                <AdminSeoSection
+                  lang={lang}
+                  products={products}
+                  categories={categories}
+                  cms={cms}
+                  tracking={tracking}
+                  setTracking={setTracking}
+                  onSaveIntegrations={handleSaveIntegrations}
+                  onEditProductSeo={handleEditProductSeo}
+                />
+              )}
+
+              {/* TAB 9: ADMIN ROLES & RBAC */}
+              {activeTab === 'admins' && (
+                <AdminRolesSection
+                  lang={lang}
+                  currentUserUid={authUser.uid}
+                  currentUserEmail={authUser.email}
+                  currentRole={currentAdminRole}
+                  adminAccounts={adminAccounts}
+                  loadingAdmins={loadingAdmins}
+                  busy={adminsBusy}
+                  onManageAdmin={handleManageAdminAccount}
+                  onRefreshAdmins={handleRefreshAdmins}
+                />
+              )}
+
+              {/* TAB 10: AGENT A & B STUDIO */}
               {activeTab === 'ai' && agentConfig && (
                 <AdminAgentSection
                   lang={lang}
@@ -3877,6 +4257,8 @@ export function AdminPortal({
                   generatedSeoPack={generatedSeoPack}
                   onGenerateSeoPack={handleGenerateSeoPack}
                   onApplySeoPackToProductForm={handleApplySeoPackToProductForm}
+                  onAnalyzeProductImage={handleAnalyzeProductImage}
+                  onApplyAnalyzedDraftToProductForm={handleApplyAnalyzedDraftToProductForm}
                   renderingReel={renderingReel}
                   videoUrl={videoUrl}
                   canvasRef={canvasRef}

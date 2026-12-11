@@ -9,6 +9,8 @@ import {
   getProductColorOptions,
   isCosmeticsCategory,
   resolveColorHex,
+  type AdminAccountRecord,
+  type AdminRole,
   type AgentPlatformConfig,
   type AnalyticsEventRecord,
   type AnalyticsTrafficSummary,
@@ -86,6 +88,7 @@ export interface MockDatabaseState {
   orders: Order[];
   orderTracking: Record<string, OrderTrackingSummary>;
   customers: CustomerPublic[];
+  adminAccounts: AdminAccountRecord[];
   wishlists: Record<string, string[]>;
   supportTickets: SupportTicket[];
   analyticsEvents: AnalyticsEventRecord[];
@@ -270,6 +273,14 @@ export function createInitialMockDatabase(): MockDatabaseState {
         createdAt: isoDaysAgo(14, 9),
       },
     ],
+    adminAccounts: [
+      {
+        uid: 'demo-admin-1',
+        email: 'admin@fuglucollection.test',
+        role: 'super_admin',
+        createdAt: isoDaysAgo(14, 9),
+      },
+    ],
     wishlists: {
       'demo-cust-1': ['prod-1', 'prod-5'],
     },
@@ -315,6 +326,9 @@ function readPersistedState(): MockDatabaseState {
           orders: Array.isArray(parsed.orders) ? parsed.orders : defaults.orders,
           orderTracking: parsed.orderTracking || defaults.orderTracking,
           customers: Array.isArray(parsed.customers) ? parsed.customers : defaults.customers,
+          adminAccounts: Array.isArray(parsed.adminAccounts)
+            ? parsed.adminAccounts
+            : defaults.adminAccounts,
           wishlists: parsed.wishlists || defaults.wishlists,
           supportTickets: Array.isArray(parsed.supportTickets)
             ? parsed.supportTickets
@@ -1222,3 +1236,63 @@ export function mockApplyAgentACommand(plan: AgentACommandPlan): {
   mockSaveProduct(next);
   return { executed: true, affectedProductId: target.id };
 }
+
+export function mockGetAdminAccounts(): AdminAccountRecord[] {
+  return clone(readPersistedState().adminAccounts);
+}
+
+export function mockGetAdminRole(uid: string): AdminRole | null {
+  const found = readPersistedState().adminAccounts.find((a) => a.uid === uid);
+  return found ? found.role : null;
+}
+
+export function mockManageAdminAccount(params: {
+  targetUid: string;
+  targetEmail: string;
+  role: AdminRole;
+  action: 'upsert' | 'delete';
+}): AdminAccountRecord[] {
+  const state = readPersistedState();
+  const cleanUid = params.targetUid.trim();
+  if (!cleanUid) {
+    throw new Error('Target user UUID is required.');
+  }
+  const superAdmins = state.adminAccounts.filter((a) => a.role === 'super_admin');
+  const existing = state.adminAccounts.find((a) => a.uid === cleanUid);
+
+  if (params.action === 'delete') {
+    if (existing?.role === 'super_admin' && superAdmins.length <= 1) {
+      throw new Error('Cannot remove the last remaining Super Admin.');
+    }
+    const next = state.adminAccounts.filter((a) => a.uid !== cleanUid);
+    writePersistedState({ ...state, adminAccounts: next });
+    return clone(next);
+  }
+
+  const cleanEmail = params.targetEmail.trim().toLowerCase();
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new Error('A valid email address is required.');
+  }
+  if (
+    existing?.role === 'super_admin' &&
+    params.role !== 'super_admin' &&
+    superAdmins.length <= 1
+  ) {
+    throw new Error('Cannot demote the last remaining Super Admin.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextRecord: AdminAccountRecord = {
+    uid: cleanUid,
+    email: cleanEmail,
+    role: params.role,
+    createdAt: existing?.createdAt || nowIso,
+    updatedAt: nowIso,
+  };
+  const next = existing
+    ? state.adminAccounts.map((a) => (a.uid === cleanUid ? nextRecord : a))
+    : [...state.adminAccounts, nextRecord];
+  writePersistedState({ ...state, adminAccounts: next });
+  return clone(next);
+}
+

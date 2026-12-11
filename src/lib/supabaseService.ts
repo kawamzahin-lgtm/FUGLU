@@ -1,11 +1,14 @@
 import {
   isCosmeticsCategory,
+  type AdminAccountRecord,
   type AdminOrderAnalyticsReport,
+  type AdminRole,
   type AgentPlatformConfig,
   type AnalyticsTrafficSummary,
   type Category,
   type CmsVersionEntry,
   type CustomerPublic,
+  type EmailLogRecord,
   type Order,
   type OrderStatus,
   type OrderTrackingSummary,
@@ -46,9 +49,12 @@ import {
   mockDeleteProduct,
   mockDeletePromo,
   mockDeletePromoCode,
+  mockGetAdminAccounts,
+  mockGetAdminRole,
   mockGetAnalyticsSummary,
   mockGetCustomerOrders,
   mockGetWishlist,
+  mockManageAdminAccount,
   mockMergeWishlist,
   mockPlaceOrder,
   mockRecordAnalyticsEvent,
@@ -262,6 +268,7 @@ interface DbPromoCodeRow {
 interface DbOrderRow {
   id: string;
   order_number: string;
+  invoice_number?: string | null;
   customer_uid?: string | null;
   customer_name: string;
   customer_phone: string;
@@ -278,6 +285,9 @@ interface DbOrderRow {
   payment_method: PaymentMethod;
   payment_reference?: string | null;
   payment_verification_status?: PaymentVerificationStatus | null;
+  payment_gateway?: string | null;
+  payment_tx_id?: string | null;
+  paid_at?: string | null;
   status: OrderStatus;
   notes?: string | null;
   created_at?: string | null;
@@ -387,6 +397,7 @@ function mapOrderFromRow(row: DbOrderRow): Order {
   return {
     id: row.id,
     orderNumber: row.order_number,
+    invoiceNumber: row.invoice_number || `INV-${row.order_number}`,
     customerUid: row.customer_uid || null,
     customerName: row.customer_name,
     customerPhone: row.customer_phone,
@@ -403,6 +414,9 @@ function mapOrderFromRow(row: DbOrderRow): Order {
     paymentMethod: row.payment_method,
     paymentReference: row.payment_reference || undefined,
     paymentVerificationStatus: row.payment_verification_status || 'pending_cod',
+    paymentGateway: row.payment_gateway || undefined,
+    paymentTxId: row.payment_tx_id || undefined,
+    paidAt: row.paid_at || undefined,
     status: row.status,
     notes: row.notes || undefined,
     createdAt: row.created_at || new Date().toISOString(),
@@ -615,8 +629,11 @@ export async function bootstrapSupabaseIfEmpty(): Promise<void> {
           tracking: {
             metaPixelId: DEFAULT_TRACKING.metaPixelId,
             gtmContainerId: DEFAULT_TRACKING.gtmContainerId,
+            stapeServerUrl: DEFAULT_TRACKING.stapeServerUrl,
             tiktokPixelId: DEFAULT_TRACKING.tiktokPixelId,
+            tiktokAdsEnabled: DEFAULT_TRACKING.tiktokAdsEnabled,
             ga4MeasurementId: DEFAULT_TRACKING.ga4MeasurementId,
+            googleSiteVerification: DEFAULT_TRACKING.googleSiteVerification,
           },
         },
       },
@@ -659,8 +676,11 @@ export function subscribePublicStorefront(callbacks: {
           {
             metaPixelId: mockState.tracking.metaPixelId,
             gtmContainerId: mockState.tracking.gtmContainerId,
+            stapeServerUrl: mockState.tracking.stapeServerUrl,
             tiktokPixelId: mockState.tracking.tiktokPixelId,
+            tiktokAdsEnabled: mockState.tracking.tiktokAdsEnabled,
             ga4MeasurementId: mockState.tracking.ga4MeasurementId,
+            googleSiteVerification: mockState.tracking.googleSiteVerification,
           },
           mockState.agentConfig.agentB.enabled !== false
         );
@@ -1081,7 +1101,7 @@ export async function placeOrderInSupabase(params: {
   items: { productId: string; variantId: string; color?: string; quantity: number; promoPageId?: string }[];
   products: Product[];
   cms: SiteCMSConfig;
-}): Promise<Order> {
+}): Promise<Order & { gatewayUrl?: string }> {
   if (shouldUseMockMode()) {
     return mockPlaceOrder(params);
   }
@@ -1094,6 +1114,8 @@ export async function placeOrderInSupabase(params: {
   const res = await fetchJsonWithTimeout<{
     ok?: boolean;
     order?: Order;
+    gatewayUrl?: string;
+    paymentGateway?: string;
     error?: string;
   }>(
     '/api/orders/place',
@@ -1137,7 +1159,9 @@ export async function placeOrderInSupabase(params: {
     throw new Error(msg);
   }
 
-  return res.data.order;
+  return res.data.gatewayUrl
+    ? { ...res.data.order, gatewayUrl: res.data.gatewayUrl }
+    : res.data.order;
 }
 
 export async function trackOrderByNumber(
@@ -1655,55 +1679,27 @@ export async function saveAdminCms(
   if (shouldUseMockMode()) {
     return mockSaveCms(cms, trackingPublic, versionMeta);
   }
-  if (!supabase) throw new Error('Supabase client is unavailable.');
+  const token = await getActiveBearerToken();
+  if (!token) throw new Error('Admin authentication required.');
 
-  const [{ data: current }, { data: versionsRow }] = await Promise.all([
-    supabase.from('site_settings').select('value').eq('key', 'public').maybeSingle(),
-    supabase.from('site_settings').select('value').eq('key', 'cms_versions').maybeSingle(),
-  ]);
-
-  const existingVal =
-    (current?.value as {
-      tracking?: Partial<TrackingConfig>;
-      agentBEnabled?: boolean;
-    }) || {};
-
-  const existingVersions = Array.isArray((versionsRow?.value as { versions?: unknown })?.versions)
-    ? ((versionsRow?.value as { versions: CmsVersionEntry[] }).versions)
-    : [];
-
-  const entry: CmsVersionEntry = {
-    id: makeSafeId('ver'),
-    label: versionMeta?.label || `Published Snapshot (${new Date().toLocaleTimeString()})`,
-    savedAt: new Date().toISOString(),
-    savedBy: versionMeta?.savedBy || 'Admin Studio',
-    cms,
-  };
-  const nextVersions = [entry, ...existingVersions].slice(0, 15);
-
-  const { error } = await supabase.from('site_settings').upsert([
+  const res = await fetchJsonWithTimeout<{
+    ok?: boolean;
+    versions?: CmsVersionEntry[];
+    error?: string;
+  }>(
+    '/api/admin/cms',
     {
-      key: 'public',
-      value: {
-        kind: 'public_cms',
-        cms,
-        agentBEnabled: existingVal.agentBEnabled !== false,
-        tracking: trackingPublic || existingVal.tracking || {},
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
       },
-      updated_at: new Date().toISOString(),
+      body: JSON.stringify({ cms, trackingPublic, versionMeta }),
     },
-    {
-      key: 'cms_versions',
-      value: {
-        kind: 'cms_versions',
-        versions: nextVersions,
-      },
-      updated_at: new Date().toISOString(),
-    },
-  ]);
-  if (error) throw new Error(error.message);
-  void purgeStorefrontEdgeCache();
-  return nextVersions;
+    15000
+  );
+  if (!res.ok) throw new Error(res.data.error || 'Failed to save CMS settings.');
+  return res.data.versions || [];
 }
 
 export async function saveAdminIntegrations(params: {
@@ -1715,36 +1711,22 @@ export async function saveAdminIntegrations(params: {
     mockSaveIntegrations(params);
     return;
   }
-  if (!supabase) throw new Error('Supabase client is unavailable.');
+  const token = await getActiveBearerToken();
+  if (!token) throw new Error('Admin authentication required.');
 
-  const { error } = await supabase.from('site_settings').upsert([
+  const res = await fetchJsonWithTimeout<{ ok?: boolean; error?: string }>(
+    '/api/admin/integrations',
     {
-      key: 'admin_integrations',
-      value: {
-        kind: 'admin_integrations',
-        tracking: params.tracking,
-        agentConfig: params.agentConfig,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
       },
-      updated_at: new Date().toISOString(),
+      body: JSON.stringify(params),
     },
-    {
-      key: 'public',
-      value: {
-        kind: 'public_cms',
-        cms: params.cms,
-        agentBEnabled: params.agentConfig.agentB.enabled,
-        tracking: {
-          metaPixelId: params.tracking.metaPixelId,
-          gtmContainerId: params.tracking.gtmContainerId,
-          tiktokPixelId: params.tracking.tiktokPixelId,
-          ga4MeasurementId: params.tracking.ga4MeasurementId,
-        },
-      },
-      updated_at: new Date().toISOString(),
-    },
-  ]);
-  if (error) throw new Error(error.message);
-  void purgeStorefrontEdgeCache();
+    15000
+  );
+  if (!res.ok) throw new Error(res.data.error || 'Failed to save integrations.');
 }
 
 export async function saveCategoryInSupabase(
@@ -1753,48 +1735,29 @@ export async function saveCategoryInSupabase(
   if (shouldUseMockMode()) {
     return mockSaveCategory(cat);
   }
-  if (!supabase) throw new Error('Supabase client is unavailable.');
+  const token = await getActiveBearerToken();
+  if (!token) throw new Error('Admin authentication required.');
 
-  const id = cat.id || makeSafeId('cat', cat.nameEn);
-  const slug =
-    (cat.slug || cat.nameEn)
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/(^-|-$)/g, '') || id;
-
-  const saved: Category = {
-    id,
-    slug,
-    parentId: cat.parentId || null,
-    level: typeof cat.level === 'number' ? cat.level : cat.parentId ? 1 : 0,
-    nameBn: cat.nameBn.trim().slice(0, 140),
-    nameEn: cat.nameEn.trim().slice(0, 140),
-    descriptionBn: (cat.descriptionBn || '').trim().slice(0, 600),
-    descriptionEn: (cat.descriptionEn || '').trim().slice(0, 600),
-    imageUrl: cat.imageUrl || '/src/assets/images/fuglu_dress_ivory_1796247330709.jpg',
-    sortOrder: Number(cat.sortOrder) || 10,
-    isActive: cat.isActive !== false,
-    isCore: Boolean(cat.isCore),
-  };
-
-  const { error } = await supabase.from('categories').upsert({
-    id: saved.id,
-    slug: saved.slug,
-    parent_id: saved.parentId || null,
-    level: saved.level ?? 0,
-    name_bn: saved.nameBn,
-    name_en: saved.nameEn,
-    description_bn: saved.descriptionBn,
-    description_en: saved.descriptionEn,
-    image_url: saved.imageUrl,
-    sort_order: saved.sortOrder,
-    is_active: saved.isActive,
-    is_core: saved.isCore,
-    updated_at: new Date().toISOString(),
-  });
-  if (error) throw new Error(error.message);
-  void purgeStorefrontEdgeCache();
-  return saved;
+  const res = await fetchJsonWithTimeout<{
+    ok?: boolean;
+    category?: Category;
+    error?: string;
+  }>(
+    '/api/admin/categories',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(cat),
+    },
+    12000
+  );
+  if (!res.ok || !res.data.category) {
+    throw new Error(res.data.error || 'Failed to save category.');
+  }
+  return res.data.category;
 }
 
 export async function deleteCategoryInSupabase(categoryId: string): Promise<void> {
@@ -1802,11 +1765,18 @@ export async function deleteCategoryInSupabase(categoryId: string): Promise<void
     mockDeleteCategory(categoryId);
     return;
   }
-  if (!supabase) throw new Error('Supabase client is unavailable.');
+  const token = await getActiveBearerToken();
+  if (!token) throw new Error('Admin authentication required.');
 
-  const { error } = await supabase.from('categories').delete().eq('id', categoryId);
-  if (error) throw new Error(error.message);
-  void purgeStorefrontEdgeCache();
+  const res = await fetchJsonWithTimeout<{ ok?: boolean; error?: string }>(
+    `/api/admin/categories/${encodeURIComponent(categoryId)}`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    },
+    12000
+  );
+  if (!res.ok) throw new Error(res.data.error || 'Failed to delete category.');
 }
 
 export async function saveProductInSupabase(
@@ -1815,119 +1785,29 @@ export async function saveProductInSupabase(
   if (shouldUseMockMode()) {
     return mockSaveProduct(prod);
   }
-  if (!supabase) throw new Error('Supabase client is unavailable.');
+  const token = await getActiveBearerToken();
+  if (!token) throw new Error('Admin authentication required.');
 
-  const id = prod.id || makeSafeId('prod', prod.titleEn);
-  const slug =
-    (prod.slug || prod.titleEn)
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/(^-|-$)/g, '') || id;
-
-  const variants =
-    Array.isArray(prod.variants) && prod.variants.length > 0
-      ? prod.variants.slice(0, 30)
-      : [
-          {
-            id: makeSafeId('v', 'std'),
-            labelBn: 'স্ট্যান্ডার্ড',
-            labelEn: 'Standard',
-            sku: `${prod.sku || 'FC'}-STD`,
-            stock: 10,
-          },
-        ];
-
-  const images =
-    Array.isArray(prod.images) && prod.images.length > 0
-      ? prod.images.slice(0, 10)
-      : ['/src/assets/images/fuglu_dress_emerald_1796247328962.jpg'];
-
-  const isCosmetics = isCosmeticsCategory(prod.categoryId);
-  const sanitizedColorOptions: ProductColorOption[] = isCosmetics
-    ? []
-    : (Array.isArray(prod.colorOptions) ? prod.colorOptions : [])
-        .map((c) => ({
-          name: (c.name || '').trim().slice(0, 60),
-          ...(c.nameBn?.trim() ? { nameBn: c.nameBn.trim().slice(0, 80) } : {}),
-          ...(c.hex?.trim() ? { hex: c.hex.trim().slice(0, 16) } : {}),
-          images: Array.isArray(c.images) ? c.images.filter(Boolean).slice(0, 8) : [],
-        }))
-        .filter((c) => Boolean(c.name))
-        .slice(0, 20);
-
-  const sanitizedColors = isCosmetics
-    ? []
-    : Array.from(
-        new Set([
-          ...sanitizedColorOptions.map((c) => c.name),
-          ...(Array.isArray(prod.colors) ? prod.colors.map((c) => c.trim()).filter(Boolean) : []),
-        ])
-      ).slice(0, 20);
-
-  const sanitizedVariants = variants.map((v) => {
-    const base = {
-      ...v,
-      stock: Math.max(0, Math.floor(Number(v.stock) || 0)),
-      priceDeltaBDT: Number(v.priceDeltaBDT) || 0,
-    };
-    if (isCosmetics) {
-      delete base.color;
-      delete base.colorBn;
-      delete base.colorHex;
-    }
-    return base;
-  });
-
-  const { error: prodErr } = await supabase.from('products').upsert({
-    id,
-    category_id: prod.categoryId,
-    subcategory_id: prod.subcategoryId || null,
-    slug,
-    title_bn: prod.titleBn.trim().slice(0, 200),
-    title_en: prod.titleEn.trim().slice(0, 200),
-    subtitle_bn: (prod.subtitleBn || '').trim().slice(0, 300),
-    subtitle_en: (prod.subtitleEn || '').trim().slice(0, 300),
-    description_bn: (prod.descriptionBn || '').trim().slice(0, 3000),
-    description_en: (prod.descriptionEn || '').trim().slice(0, 3000),
-    seo_title: (prod.seoTitle || '').trim().slice(0, 180),
-    seo_description: (prod.seoDescription || '').trim().slice(0, 360),
-    tags: Array.isArray(prod.tags) ? prod.tags.slice(0, 20) : [],
-    sizes: Array.isArray(prod.sizes) ? prod.sizes.slice(0, 20) : [],
-    colors: sanitizedColors,
-    color_options: sanitizedColorOptions,
-    sku: (prod.sku || `FC-${Date.now().toString().slice(-4)}`).trim().slice(0, 64),
-    price_bdt: Math.max(1, Number(prod.priceBDT)),
-    compare_at_price_bdt: prod.compareAtPriceBDT ? Number(prod.compareAtPriceBDT) : null,
-    images,
-    promo_video_url: prod.promoVideoUrl || null,
-    variants: sanitizedVariants,
-    featured: prod.featured !== false,
-    is_active: prod.isActive !== false,
-    updated_at: new Date().toISOString(),
-  });
-  if (prodErr) throw new Error(prodErr.message);
-
-  const { error: stockErr } = await supabase.from('product_stock').upsert(
-    sanitizedVariants.map((v) => ({
-      id: `${id}_${v.id}`,
-      product_id: id,
-      variant_id: v.id,
-      stock: v.stock,
-      updated_at: new Date().toISOString(),
-    }))
+  const res = await fetchJsonWithTimeout<{
+    ok?: boolean;
+    product?: Product;
+    error?: string;
+  }>(
+    '/api/admin/products',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(prod),
+    },
+    15000
   );
-  if (stockErr) throw new Error(stockErr.message);
-
-  void purgeStorefrontEdgeCache();
-  return {
-    ...prod,
-    id,
-    slug,
-    colors: isCosmetics ? undefined : sanitizedColors,
-    colorOptions: isCosmetics ? undefined : sanitizedColorOptions,
-    images,
-    variants: sanitizedVariants,
-  } as Product;
+  if (!res.ok || !res.data.product) {
+    throw new Error(res.data.error || 'Failed to save product.');
+  }
+  return res.data.product;
 }
 
 export async function deleteProductInSupabase(productId: string): Promise<void> {
@@ -1935,12 +1815,18 @@ export async function deleteProductInSupabase(productId: string): Promise<void> 
     mockDeleteProduct(productId);
     return;
   }
-  if (!supabase) throw new Error('Supabase client is unavailable.');
+  const token = await getActiveBearerToken();
+  if (!token) throw new Error('Admin authentication required.');
 
-  await supabase.from('product_stock').delete().eq('product_id', productId);
-  const { error } = await supabase.from('products').delete().eq('id', productId);
-  if (error) throw new Error(error.message);
-  void purgeStorefrontEdgeCache();
+  const res = await fetchJsonWithTimeout<{ ok?: boolean; error?: string }>(
+    `/api/admin/products/${encodeURIComponent(productId)}`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    },
+    12000
+  );
+  if (!res.ok) throw new Error(res.data.error || 'Failed to delete product.');
 }
 
 export async function savePromoCodeInSupabase(
@@ -1949,33 +1835,29 @@ export async function savePromoCodeInSupabase(
   if (shouldUseMockMode()) {
     return mockSavePromoCode(promo);
   }
-  if (!supabase) throw new Error('Supabase client is unavailable.');
+  const token = await getActiveBearerToken();
+  if (!token) throw new Error('Admin authentication required.');
 
-  const id = promo.id || makeSafeId('code', promo.code);
-  const cleanCode = promo.code.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
-
-  const { error } = await supabase.from('promo_codes').upsert({
-    id,
-    code: cleanCode,
-    description_bn: (promo.descriptionBn || '').trim().slice(0, 240),
-    description_en: (promo.descriptionEn || '').trim().slice(0, 240),
-    discount_percent: Math.max(1, Math.min(90, Math.round(Number(promo.discountPercent) || 10))),
-    min_order_bdt: Math.max(0, Math.round(Number(promo.minOrderBDT) || 0)),
-    max_discount_bdt: promo.maxDiscountBDT ? Math.round(promo.maxDiscountBDT) : null,
-    starts_at: promo.startsAt || new Date().toISOString(),
-    expires_at: promo.expiresAt || new Date(Date.now() + 30 * 86400_000).toISOString(),
-    usage_limit: promo.usageLimit ? Math.round(promo.usageLimit) : null,
-    is_active: promo.isActive !== false,
-    updated_at: new Date().toISOString(),
-  });
-  if (error) throw new Error(error.message);
-
-  return {
-    ...promo,
-    id,
-    code: cleanCode,
-    usedCount: promo.usedCount ?? 0,
-  };
+  const res = await fetchJsonWithTimeout<{
+    ok?: boolean;
+    promoCode?: PromoCode;
+    error?: string;
+  }>(
+    '/api/admin/promo-codes',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(promo),
+    },
+    12000
+  );
+  if (!res.ok || !res.data.promoCode) {
+    throw new Error(res.data.error || 'Failed to save promo code.');
+  }
+  return res.data.promoCode;
 }
 
 export async function deletePromoCodeInSupabase(promoCodeId: string): Promise<void> {
@@ -1983,10 +1865,18 @@ export async function deletePromoCodeInSupabase(promoCodeId: string): Promise<vo
     mockDeletePromoCode(promoCodeId);
     return;
   }
-  if (!supabase) throw new Error('Supabase client is unavailable.');
+  const token = await getActiveBearerToken();
+  if (!token) throw new Error('Admin authentication required.');
 
-  const { error } = await supabase.from('promo_codes').delete().eq('id', promoCodeId);
-  if (error) throw new Error(error.message);
+  const res = await fetchJsonWithTimeout<{ ok?: boolean; error?: string }>(
+    `/api/admin/promo-codes/${encodeURIComponent(promoCodeId)}`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    },
+    12000
+  );
+  if (!res.ok) throw new Error(res.data.error || 'Failed to delete promo code.');
 }
 
 export async function updateOrderStatusInSupabase(params: {
@@ -1999,20 +1889,22 @@ export async function updateOrderStatusInSupabase(params: {
     mockUpdateOrderStatus(params);
     return;
   }
-  if (!supabase) throw new Error('Supabase client is unavailable.');
+  const token = await getActiveBearerToken();
+  if (!token) throw new Error('Admin authentication required.');
 
-  const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
-  if (params.status) patch.status = params.status;
-  if (params.paymentVerificationStatus) {
-    patch.payment_verification_status = params.paymentVerificationStatus;
-  }
-
-  const [ordRes, trkRes] = await Promise.all([
-    supabase.from('orders').update(patch).eq('id', params.orderId),
-    supabase.from('order_tracking').update(patch).eq('order_number', params.orderNumber),
-  ]);
-  if (ordRes.error) throw new Error(ordRes.error.message);
-  if (trkRes.error) throw new Error(trkRes.error.message);
+  const res = await fetchJsonWithTimeout<{ ok?: boolean; error?: string }>(
+    '/api/admin/orders/status',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(params),
+    },
+    12000
+  );
+  if (!res.ok) throw new Error(res.data.error || 'Failed to update order status.');
 }
 
 export async function updateSupportTicketStatusInSupabase(
@@ -2023,16 +1915,22 @@ export async function updateSupportTicketStatusInSupabase(
     mockUpdateTicketStatus(ticketId, status);
     return;
   }
-  if (!supabase) throw new Error('Supabase client is unavailable.');
+  const token = await getActiveBearerToken();
+  if (!token) throw new Error('Admin authentication required.');
 
-  const { error } = await supabase
-    .from('support_tickets')
-    .update({
-      status,
-      updated_at: new Date().toISOString(),
-    })
-    .eq('id', ticketId);
-  if (error) throw new Error(error.message);
+  const res = await fetchJsonWithTimeout<{ ok?: boolean; error?: string }>(
+    '/api/admin/tickets/status',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ ticketId, status }),
+    },
+    12000
+  );
+  if (!res.ok) throw new Error(res.data.error || 'Failed to update ticket status.');
 }
 
 export async function savePromoPageInSupabase(
@@ -2041,37 +1939,29 @@ export async function savePromoPageInSupabase(
   if (shouldUseMockMode()) {
     return mockSavePromo(promo);
   }
-  if (!supabase) throw new Error('Supabase client is unavailable.');
+  const token = await getActiveBearerToken();
+  if (!token) throw new Error('Admin authentication required.');
 
-  const id = promo.id || makeSafeId('promo', promo.titleEn);
-  const slug =
-    (promo.slug || promo.titleEn)
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/(^-|-$)/g, '') || id;
-
-  const { error } = await supabase.from('promo_pages').upsert({
-    id,
-    slug,
-    title_bn: promo.titleBn.trim().slice(0, 200),
-    title_en: promo.titleEn.trim().slice(0, 200),
-    eyebrow_bn: (promo.eyebrowBn || 'বিশেষ প্রমোশনাল অফার').slice(0, 160),
-    eyebrow_en: (promo.eyebrowEn || 'Exclusive Campaign Offer').slice(0, 160),
-    subtitle_bn: (promo.subtitleBn || '').slice(0, 500),
-    subtitle_en: (promo.subtitleEn || '').slice(0, 500),
-    product_id: promo.productId,
-    offer_price_bdt: Math.max(1, Number(promo.offerPriceBDT) || 3500),
-    benefits_bn: (promo.benefitsBn || []).slice(0, 10),
-    benefits_en: (promo.benefitsEn || []).slice(0, 10),
-    hero_image_url: promo.heroImageUrl || '/src/assets/images/fuglu_dress_emerald_1796247328962.jpg',
-    promo_video_caption_bn: (promo.promoVideoCaptionBn || '').slice(0, 240),
-    promo_video_caption_en: (promo.promoVideoCaptionEn || '').slice(0, 240),
-    is_published: promo.isPublished !== false,
-    updated_at: new Date().toISOString(),
-  });
-  if (error) throw new Error(error.message);
-  void purgeStorefrontEdgeCache();
-  return { ...promo, id, slug } as PromoPage;
+  const res = await fetchJsonWithTimeout<{
+    ok?: boolean;
+    promoPage?: PromoPage;
+    error?: string;
+  }>(
+    '/api/admin/promo-pages',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(promo),
+    },
+    12000
+  );
+  if (!res.ok || !res.data.promoPage) {
+    throw new Error(res.data.error || 'Failed to save promo page.');
+  }
+  return res.data.promoPage;
 }
 
 export async function deletePromoPageInSupabase(promoId: string): Promise<void> {
@@ -2079,9 +1969,192 @@ export async function deletePromoPageInSupabase(promoId: string): Promise<void> 
     mockDeletePromo(promoId);
     return;
   }
+  const token = await getActiveBearerToken();
+  if (!token) throw new Error('Admin authentication required.');
+
+  const res = await fetchJsonWithTimeout<{ ok?: boolean; error?: string }>(
+    `/api/admin/promo-pages/${encodeURIComponent(promoId)}`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    },
+    12000
+  );
+  if (!res.ok) throw new Error(res.data.error || 'Failed to delete promo page.');
+}
+
+export async function downloadOrderInvoicePdf(params: {
+  orderNumber: string;
+  phone?: string;
+  mockOrder?: Order;
+  isAdmin?: boolean;
+}): Promise<void> {
+  const cleanNum = params.orderNumber.trim().toUpperCase();
+  const token = await getActiveBearerToken();
+
+  let res: Response;
+  if (params.isAdmin && !shouldUseMockMode()) {
+    if (!token) throw new Error('Admin authentication required.');
+    res = await fetch(`/api/admin/orders/${encodeURIComponent(cleanNum)}/invoice`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+  } else {
+    res = await fetch('/api/orders/invoice', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({
+        orderNumber: cleanNum,
+        phone: params.phone,
+        mockOrder:
+          params.mockOrder ||
+          (shouldUseMockMode()
+            ? getMockState().orders.find((o) => o.orderNumber.toUpperCase() === cleanNum)
+            : undefined),
+      }),
+    });
+  }
+
+  if (!res.ok) {
+    const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errPayload.error || 'Could not generate invoice PDF.');
+  }
+
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = `FUGLU-Invoice-${cleanNum}.pdf`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+}
+
+export async function fetchAdminEmailLogs(limit = 30): Promise<EmailLogRecord[]> {
+  if (shouldUseMockMode()) return [];
+  const token = await getActiveBearerToken();
+  if (!token) return [];
+  const res = await fetchJsonWithTimeout<{ ok?: boolean; logs?: EmailLogRecord[] }>(
+    `/api/admin/email-logs?limit=${encodeURIComponent(String(limit))}`,
+    { headers: { Authorization: `Bearer ${token}` } },
+    10000
+  );
+  return res.ok && Array.isArray(res.data.logs) ? res.data.logs : [];
+}
+
+export async function fetchGatewayHealthStatus(): Promise<{
+  geminiModel?: string;
+  sslcommerz?: { configured: boolean; sandbox: boolean; baseUrl: string };
+  emailConfigured?: boolean;
+} | null> {
+  const res = await fetchJsonWithTimeout<{
+    geminiModel?: string;
+    sslcommerz?: { configured: boolean; sandbox: boolean; baseUrl: string };
+    emailConfigured?: boolean;
+  }>('/api/health', {}, 6000).catch(() => null);
+  return res?.ok ? res.data : null;
+}
+
+// ---------- Admin RBAC & Full CSV Export Helpers ----------
+
+export async function fetchAdminAccounts(): Promise<AdminAccountRecord[]> {
+  if (shouldUseMockMode()) {
+    return mockGetAdminAccounts();
+  }
   if (!supabase) throw new Error('Supabase client is unavailable.');
 
-  const { error } = await supabase.from('promo_pages').delete().eq('id', promoId);
+  const { data, error } = await supabase
+    .from('admins')
+    .select('uid, email, role, created_at, updated_at')
+    .order('created_at', { ascending: true });
+
   if (error) throw new Error(error.message);
-  void purgeStorefrontEdgeCache();
+  return ((data || []) as Array<Record<string, unknown>>).map((row) => ({
+    uid: String(row.uid || ''),
+    email: String(row.email || ''),
+    role: row.role === 'super_admin' ? 'super_admin' : 'admin',
+    createdAt: typeof row.created_at === 'string' ? row.created_at : undefined,
+    updatedAt: typeof row.updated_at === 'string' ? row.updated_at : undefined,
+  }));
 }
+
+export async function fetchCurrentAdminRole(uid: string): Promise<AdminRole | null> {
+  if (shouldUseMockMode()) {
+    return mockGetAdminRole(uid);
+  }
+  if (!supabase || !uid) return null;
+
+  const { data, error } = await supabase
+    .from('admins')
+    .select('role')
+    .eq('uid', uid)
+    .maybeSingle();
+
+  if (error || !data) return null;
+  return (data as { role?: string }).role === 'super_admin' ? 'super_admin' : 'admin';
+}
+
+export async function manageAdminAccount(params: {
+  targetUid: string;
+  targetEmail: string;
+  role: AdminRole;
+  action: 'upsert' | 'delete';
+}): Promise<AdminAccountRecord[]> {
+  if (shouldUseMockMode()) {
+    return mockManageAdminAccount(params);
+  }
+  if (!supabase) throw new Error('Supabase client is unavailable.');
+
+  const { error } = await supabase.rpc('manage_admin_account', {
+    p_target_uid: params.targetUid.trim(),
+    p_target_email: params.targetEmail.trim().toLowerCase(),
+    p_role: params.role,
+    p_action: params.action,
+  });
+
+  if (error) throw new Error(error.message);
+  return fetchAdminAccounts();
+}
+
+export async function fetchAllAdminOrdersForExport(params?: {
+  status?: string;
+  search?: string;
+}): Promise<Order[]> {
+  const collected: Order[] = [];
+  let page = 1;
+  while (page <= 10) {
+    const res = await fetchAdminOrdersPage({
+      page,
+      limit: 100,
+      status: params?.status,
+      search: params?.search,
+    });
+    collected.push(...res.rows);
+    if (collected.length >= res.total || res.rows.length < 100) break;
+    page += 1;
+  }
+  return collected;
+}
+
+export async function fetchAllAdminCustomersForExport(params?: {
+  search?: string;
+}): Promise<CustomerPublic[]> {
+  const collected: CustomerPublic[] = [];
+  let page = 1;
+  while (page <= 10) {
+    const res = await fetchAdminCustomersPage({
+      page,
+      limit: 100,
+      search: params?.search,
+    });
+    collected.push(...res.rows);
+    if (collected.length >= res.total || res.rows.length < 100) break;
+    page += 1;
+  }
+  return collected;
+}
+

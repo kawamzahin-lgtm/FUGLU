@@ -1187,3 +1187,146 @@ test('supports guest checkout without authorization header while blocking admin 
   }
 });
 
+test('serves robots.txt, sitemap.xml, and accurate health runtime model', async () => {
+  const db = createSimDb();
+  const restoreFetch = installFetchMock(db);
+  try {
+    const env = makeProdEnv();
+    const robotsRes = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/robots.txt', { method: 'GET' }),
+      env
+    );
+    assert.equal(robotsRes.status, 200);
+    const robotsBody = await robotsRes.text();
+    assert.ok(robotsBody.includes('Disallow: /admin'));
+    assert.ok(robotsBody.includes('Sitemap: https://fuglucollection.com/sitemap.xml'));
+
+    const sitemapRes = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/sitemap.xml', { method: 'GET' }),
+      env
+    );
+    assert.equal(sitemapRes.status, 200);
+    assert.ok((sitemapRes.headers.get('Content-Type') || '').includes('application/xml'));
+    const xml = await sitemapRes.text();
+    assert.ok(xml.includes('https://fuglucollection.com/shop'));
+
+    const healthRes = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/api/health', { method: 'GET' }),
+      env
+    );
+    assert.equal(healthRes.status, 200);
+    const healthJson = (await healthRes.json()) as { geminiModel?: string };
+    assert.equal(healthJson.geminiModel, 'gemini-4-hydrogen');
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('blocks card payment submission when card merchant API is not configured and requires valid mobile payment ref', async () => {
+  const { validatePaymentSubmission } = await import('./index');
+  const cardBlocked = validatePaymentSubmission({
+    paymentMethod: 'card',
+    cmsPaymentConfig: {
+      methods: {
+        card: { apiConnectionStatus: 'not_configured', enabled: false },
+      },
+    },
+  });
+  assert.equal(cardBlocked.ok, false);
+
+  const shortBkashRef = validatePaymentSubmission({
+    paymentMethod: 'bkash',
+    paymentReference: '12',
+    cmsPaymentConfig: {
+      methods: {
+        bkash: { enabled: true },
+      },
+    },
+  });
+  assert.equal(shortBkashRef.ok, false);
+
+  const validCod = validatePaymentSubmission({
+    paymentMethod: 'cod',
+    customerEmail: 'buyer@example.com',
+    cmsPaymentConfig: {
+      methods: {
+        cod: { enabled: true },
+      },
+    },
+  });
+  assert.equal(validCod.ok, true);
+});
+
+test('Agent A validateAgentImageInput blocks SVG data URIs and local/SSRF URLs', async () => {
+  const { validateAgentImageInput } = await import('./agentA');
+  assert.equal(
+    validateAgentImageInput({ imageBase64: 'data:image/svg+xml;base64,PHN2Zz4=' }).ok,
+    false
+  );
+  assert.equal(
+    validateAgentImageInput({ imageUrl: 'http://127.0.0.1/secret.png' }).ok,
+    false
+  );
+  assert.equal(
+    validateAgentImageInput({ imageUrl: 'https://cdn.fuglu.example/dress.webp' }).ok,
+    true
+  );
+});
+
+test('support ticket creation ignores forged body.customerUid when unauthenticated and Agent B honors Tier 1 fees', async () => {
+  const db = createSimDb();
+  let capturedTicketBody: Record<string, unknown> | null = null;
+  const restoreFetch = installFetchMock(db);
+  const mockedFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (new URL(urlStr).pathname === '/rest/v1/support_tickets' && init?.method === 'POST') {
+      capturedTicketBody = JSON.parse(String(init.body || '{}')) as Record<string, unknown>;
+      return new Response(null, { status: 201 });
+    }
+    return mockedFetch(input, init);
+  }) as typeof fetch;
+
+  try {
+    const prodEnv = makeProdEnv();
+    const res = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/api/support/ticket', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customerName: 'Guest Visitor',
+          customerContact: '01711223344',
+          customerUid: 'forged-victim-uid',
+          question: 'Need sizing help for three piece',
+          turnstileToken: 'valid-turnstile-token',
+        }),
+      }),
+      prodEnv
+    );
+    assert.equal(res.status, 201);
+    assert.ok(capturedTicketBody);
+    assert.equal((capturedTicketBody as Record<string, unknown>).customer_uid, null);
+
+    // Agent B Tier 1 uses dynamic CMS delivery fees instead of stale hardcoded values
+    const tier1Res = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/api/agent-b', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: 'What is the delivery charge in Dhaka?',
+          lang: 'en',
+        }),
+      }),
+      prodEnv
+    );
+    assert.equal(tier1Res.status, 200);
+    const tier1Json = (await tier1Res.json()) as { reply: string; tier1Matched: boolean };
+    assert.equal(tier1Json.tier1Matched, true);
+    assert.ok(tier1Json.reply.includes('70'));
+    assert.ok(tier1Json.reply.includes('130'));
+  } finally {
+    restoreFetch();
+  }
+});
+
+

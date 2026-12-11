@@ -195,7 +195,11 @@ export function ProductDetailModal({
                       >
                         <img
                           src={img}
-                          alt=""
+                          alt={`${lang === 'bn' ? product.titleBn : product.titleEn} view ${idx + 1}`}
+                          width={64}
+                          height={80}
+                          loading="lazy"
+                          decoding="async"
                           referrerPolicy="no-referrer"
                           className="w-full h-full object-cover"
                         />

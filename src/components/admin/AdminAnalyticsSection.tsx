@@ -6,6 +6,7 @@ import {
   Eye,
   Info,
   Package,
+  Printer,
   ShoppingBag,
   TrendingUp,
   Users,
@@ -20,6 +21,11 @@ import {
   type OrderStatus,
   type Product,
 } from '../../lib/commerce';
+import {
+  buildOrdersCsv,
+  buildTopProductsCsv,
+  triggerCsvDownload,
+} from '../../lib/csvExport';
 
 type DatePreset = 'today' | 'last_7' | 'this_month' | 'prev_month' | 'custom';
 
@@ -31,7 +37,9 @@ interface AdminAnalyticsSectionProps {
   trafficSummary: AnalyticsTrafficSummary;
   orderAnalytics: AdminOrderAnalyticsReport | null;
   loadingAnalytics?: boolean;
+  exportingAllOrders?: boolean;
   onDateRangeChange?: (fromIso: string, toIso: string) => Promise<void> | void;
+  onExportAllOrders?: () => Promise<void> | void;
 }
 
 function startOfDay(date: Date): Date {
@@ -56,7 +64,9 @@ export function AdminAnalyticsSection({
   trafficSummary,
   orderAnalytics,
   loadingAnalytics = false,
+  exportingAllOrders = false,
   onDateRangeChange,
+  onExportAllOrders,
 }: AdminAnalyticsSectionProps) {
   const [mountNow] = useState(() => new Date());
   const [preset, setPreset] = useState<DatePreset>('this_month');
@@ -138,42 +148,18 @@ export function AdminAnalyticsSection({
       : '—';
 
   function handleExportCsv() {
-    const header = [
-      'OrderNumber',
-      'CreatedAt',
-      'Customer',
-      'Phone',
-      'City',
-      'Status',
-      'PaymentMethod',
-      'PromoCode',
-      'DiscountBDT',
-      'TotalBDT',
-    ];
-    const rows = orders.map((o) => [
-      o.orderNumber,
-      o.createdAt,
-      `"${(o.customerName || '').replace(/"/g, '""')}"`,
-      o.customerPhone,
-      `"${(o.city || '').replace(/"/g, '""')}"`,
-      o.status,
-      o.paymentMethod,
-      o.promoCode || '',
-      String(o.discountBDT || 0),
-      String(o.totalBDT),
-    ]);
-    const csv = [header.join(','), ...rows.map((r) => r.join(','))].join('\n');
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `fuglu-orders-${preset}-${todayStr}.csv`;
-    link.click();
-    URL.revokeObjectURL(url);
+    triggerCsvDownload(`fuglu-orders-${preset}-${todayStr}.csv`, buildOrdersCsv(orders));
+  }
+
+  function handleExportTopProductsCsv() {
+    triggerCsvDownload(
+      `fuglu-top-products-${preset}-${todayStr}.csv`,
+      buildTopProductsCsv(topProducts)
+    );
   }
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-8 print-sheet-reset">
       <div className="atelier-panel p-6 flex flex-wrap items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="text-[11px] uppercase tracking-[0.18em] text-[#8F6E2C] font-sans-ui font-semibold flex items-center gap-1.5">
@@ -192,7 +178,7 @@ export function AdminAnalyticsSection({
           </h2>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 no-print">
           {(
             [
               { id: 'today', labelEn: 'Today', labelBn: 'আজ' },
@@ -218,10 +204,37 @@ export function AdminAnalyticsSection({
           <button
             type="button"
             onClick={handleExportCsv}
-            className="atelier-btn-secondary px-3.5 py-1.5 text-xs flex items-center gap-1.5"
+            className="atelier-btn-secondary px-3 py-1.5 text-xs flex items-center gap-1.5"
           >
             <Download className="w-3.5 h-3.5 text-[#8F6E2C]" />
-            <span>Export Loaded CSV</span>
+            <span>Page CSV</span>
+          </button>
+          {onExportAllOrders && (
+            <button
+              type="button"
+              disabled={exportingAllOrders}
+              onClick={() => void onExportAllOrders()}
+              className="atelier-btn-secondary px-3 py-1.5 text-xs flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <Download className="w-3.5 h-3.5 text-[#8F6E2C]" />
+              <span>{exportingAllOrders ? 'Exporting...' : 'All Orders CSV'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleExportTopProductsCsv}
+            className="atelier-btn-secondary px-3 py-1.5 text-xs flex items-center gap-1.5"
+          >
+            <Download className="w-3.5 h-3.5 text-[#8F6E2C]" />
+            <span>Top Products CSV</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="atelier-btn-primary px-3.5 py-1.5 text-xs flex items-center gap-1.5"
+          >
+            <Printer className="w-3.5 h-3.5" />
+            <span>Print Report</span>
           </button>
         </div>
       </div>

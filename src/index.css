@@ -304,6 +304,10 @@
 }
 
 @media print {
+  @page {
+    size: auto;
+    margin: 12mm;
+  }
   body {
     background: #ffffff !important;
     color: #111111 !important;
@@ -313,5 +317,35 @@
   }
   .print-only {
     display: block !important;
+  }
+  body.printing-checkout-invoice header,
+  body.printing-checkout-invoice main,
+  body.printing-checkout-invoice footer {
+    display: none !important;
+  }
+  .print-modal-wrapper {
+    position: static !important;
+    inset: auto !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    backdrop-filter: none !important;
+    overflow: visible !important;
+  }
+  .print-sheet-reset {
+    background: #ffffff !important;
+    color: #111111 !important;
+    border: 1px solid #d4d4d4 !important;
+    box-shadow: none !important;
+    max-height: none !important;
+    overflow: visible !important;
+    backdrop-filter: none !important;
+  }
+  .print-sheet-reset * {
+    color: #111111 !important;
+    background-color: transparent !important;
+    border-color: #d4d4d4 !important;
+  }
+  .print-sheet-reset thead {
+    background-color: #f3f4f6 !important;
   }
 }

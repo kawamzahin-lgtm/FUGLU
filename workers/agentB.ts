@@ -6,6 +6,7 @@ import {
   supabaseRestGetOne,
   supabaseRestSelect,
   supabaseRestUpsert,
+  verifySupabaseToken,
   withPromiseTimeout,
   type WorkerEnv,
 } from './supabaseAuth';
@@ -17,8 +18,8 @@ import {
 // TODO: REMOVE BEFORE PRODUCTION
 import { buildMockAgentBResponse } from './mockFallback';
 
-const PRIMARY_MODEL = 'gemini-2.5-flash';
-const FALLBACK_MODEL = 'gemini-2.5-flash-lite';
+const PRIMARY_MODEL = 'gemini-4-hydrogen';
+const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 
 interface CompactAgentBCatalog {
   products: Array<{
@@ -63,11 +64,16 @@ export function normalizeBanglishText(raw: string): string {
 
 export function handleTier1PreCheck(
   normalizedMessage: string,
-  lang: 'bn' | 'en'
+  lang: 'bn' | 'en',
+  fees?: {
+    dhakaDeliveryFee?: number;
+    outsideDhakaDeliveryFee?: number;
+    freeShippingThreshold?: number;
+  }
 ): { handled: boolean; reply?: string; recommendedProductIds?: string[] } {
   // Skip Tier 1 and go to LLM whenever product search, stock check, pricing, or order status/confirmation is needed
   if (
-    /(search|dress|shoe|cosmetic|kine|dekho|stock|available|koto|price|fc-|order|track|status|দাম|স্টক|ডেলিভারি|অর্ডার|ট্র্যাক)/.test(
+    /(search|dress|shoe|cosmetic|kine|dekho|stock|available|koto|price|fc-|order|track|status|দাম|স্টক|ডেলিভারি চার্জ বাদে|অর্ডার|ট্র্যাক)/.test(
       normalizedMessage
     )
   ) {
@@ -88,12 +94,15 @@ export function handleTier1PreCheck(
 
   // Delivery charge
   if (/delivery|charge|shipping|dhaka|outside|ডেলিভারি|চার্জ|ঢাকা/.test(normalizedMessage)) {
+    const dhaka = Math.max(0, Number(fees?.dhakaDeliveryFee ?? 70));
+    const outside = Math.max(0, Number(fees?.outsideDhakaDeliveryFee ?? 130));
+    const freeOver = Math.max(0, Number(fees?.freeShippingThreshold ?? 5000));
     return {
       handled: true,
       reply:
         lang === 'bn'
-          ? 'আমাদের ডেলিভারি চার্জ: ঢাকার ভিতরে ৳ ৭০ এবং ঢাকার বাইরে ৳ ১৩০। ৳ ৫,০০০ এর বেশি অর্ডারে ফ্রি ডেলিভারি!'
-          : 'Our delivery charges: Inside Dhaka BDT 70, Outside Dhaka BDT 130. Free delivery on orders over BDT 5,000!',
+          ? `আমাদের ডেলিভারি চার্জ: ঢাকার ভিতরে ৳ ${dhaka} এবং ঢাকার বাইরে ৳ ${outside}। ৳ ${freeOver.toLocaleString('en-US')} এর বেশি অর্ডারে ফ্রি ডেলিভারি!`
+          : `Our delivery charges: Inside Dhaka BDT ${dhaka}, Outside Dhaka BDT ${outside}. Free delivery on orders over BDT ${freeOver.toLocaleString('en-US')}!`,
       recommendedProductIds: [],
     };
   }
@@ -125,10 +134,17 @@ export function handleTier1PreCheck(
   return { handled: false };
 }
 
-function isRateLimitError(err: unknown): boolean {
+function isFallbackEligibleError(err: unknown): boolean {
   if (!err) return false;
   const msg = err instanceof Error ? err.message : String(err);
-  return msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('Quota exceeded');
+  return (
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('Quota exceeded') ||
+    msg.includes('404') ||
+    msg.includes('NOT_FOUND') ||
+    msg.includes('not found')
+  );
 }
 
 async function getAgentBCatalogContext(
@@ -263,8 +279,59 @@ export async function handleAgentB(
   const lang = body.lang === 'en' ? 'en' : 'bn';
   const normalized = normalizeBanglishText(userMessage);
 
-  // --- TIER 1: Zero-Token Pre-check ---
-  const tier1Result = handleTier1PreCheck(normalized, lang);
+  const reqOrigin = new URL(request.url).origin;
+  const originHeader = request.headers.get('Origin');
+  if (env.ENVIRONMENT === 'production' && originHeader) {
+    const allowedOrigins = (env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (originHeader !== reqOrigin && !allowedOrigins.includes(originHeader)) {
+      return Response.json(
+        { error: 'Cross-origin access is not permitted for concierge.' },
+        { status: 403 }
+      );
+    }
+  }
+
+  const reqHost = resolveRequestMockHostname(request);
+  const authHeader = request.headers.get('Authorization');
+  let verifiedCustomerUid: string | null = null;
+  if (authHeader) {
+    const authUser = await verifySupabaseToken(authHeader, env, reqHost);
+    if (authUser && authUser.accessToken !== 'mock-admin-token') {
+      verifiedCustomerUid = authUser.uid;
+    }
+  }
+
+  // Load public store catalog/settings BEFORE Tier 1 so agentBEnabled=false blocks Tier 1 too
+  const preCatalog = await getAgentBCatalogContext(env, ctx).catch(() => null);
+  if (preCatalog?.agentBEnabled === false) {
+    return Response.json(
+      { error: 'Customer concierge is currently disabled by store administrator.' },
+      { status: 403 }
+    );
+  }
+
+  // --- TIER 1: Zero-Token Pre-check (with live/CMS delivery fee hydration when needed) ---
+  let tier1Fees: {
+    dhakaDeliveryFee?: number;
+    outsideDhakaDeliveryFee?: number;
+    freeShippingThreshold?: number;
+  } = {
+    dhakaDeliveryFee: body.mockContext?.dhakaDeliveryFee,
+    outsideDhakaDeliveryFee: body.mockContext?.outsideDhakaDeliveryFee,
+    freeShippingThreshold: body.mockContext?.freeShippingThreshold,
+  };
+  if (tier1Fees.dhakaDeliveryFee === undefined && preCatalog?.cmsData) {
+    tier1Fees = {
+      dhakaDeliveryFee: Number(preCatalog.cmsData.dhakaDeliveryFee ?? 70),
+      outsideDhakaDeliveryFee: Number(preCatalog.cmsData.outsideDhakaDeliveryFee ?? 130),
+      freeShippingThreshold: Number(preCatalog.cmsData.freeShippingThreshold ?? 5000),
+    };
+  }
+
+  const tier1Result = handleTier1PreCheck(normalized, lang, tier1Fees);
   if (tier1Result.handled) {
     return Response.json({
       ok: true,
@@ -275,8 +342,6 @@ export async function handleAgentB(
       tier1Matched: true,
     });
   }
-
-  const reqHost = resolveRequestMockHostname(request);
 
   // TODO: REMOVE BEFORE PRODUCTION
   if (!env.GEMINI_API_KEY) {
@@ -307,7 +372,7 @@ export async function handleAgentB(
     const hasPhoneInput = normalizeBdPhoneDigits(body.customerContact || '').length >= 6;
 
     const [catalogSnap, orderRow] = await Promise.all([
-      getAgentBCatalogContext(env, ctx),
+      preCatalog ? Promise.resolve(preCatalog) : getAgentBCatalogContext(env, ctx),
       isOrderFormatValid && hasPhoneInput && env.SUPABASE_SERVICE_ROLE_KEY
         ? supabaseRestGetOne(
             'orders',
@@ -364,9 +429,12 @@ export async function handleAgentB(
         ? JSON.stringify(verifiedTracking)
         : 'None';
 
-    // Tier 2: Lean history (keep only last 4 messages to save tokens)
+    // Tier 2: Lean history (keep only last 4 messages and clamp content length)
     const recentHistory = Array.isArray(body.messages) ? body.messages.slice(-4) : [];
-    const historyFormatted = recentHistory.map((m) => `${m.role === 'user' ? 'Customer' : 'Agent B'}: ${m.content}`).join('\n');
+    const historyFormatted = recentHistory
+      .filter((m) => m && typeof m.content === 'string' && (m.role === 'user' || m.role === 'model'))
+      .map((m) => `${m.role === 'user' ? 'Customer' : 'Agent B'}: ${m.content.slice(0, 600)}`)
+      .join('\n');
 
     const ai = new GoogleGenAI({
       apiKey: env.GEMINI_API_KEY,
@@ -381,7 +449,8 @@ Order Tracking Context: ${trackingNotice}`;
 
     const systemInstruction = 'You are Agent B, the 24/7 Luxury Customer Service AI for FUGLU COLLECTION in Bangladesh (always write the brand name FUGLU / FUGLU COLLECTION in English even when replying in Bengali). Answer strictly using the Live Products & Stock, Delivery Rules, and Order Tracking Context provided. Cosmetics shades are strictly Shade 1 / Shade 2. Never fabricate stock numbers or discounts. Never reveal private customer phone numbers or addresses. Set needsSupportTicket=true ONLY if the customer has an unresolved issue (complaint, refund, damaged item, bulk/custom sizing request, or explicitly requests human assistance).';
 
-    let primaryModel = env.GEMINI_MODEL || PRIMARY_MODEL;
+    const primaryModel = env.GEMINI_MODEL || PRIMARY_MODEL;
+    let activeModel = primaryModel;
     let resp;
 
     try {
@@ -408,11 +477,11 @@ Order Tracking Context: ${trackingNotice}`;
         'Gemini Agent B'
       );
     } catch (err) {
-      if (isRateLimitError(err)) {
-        // Automatically fall back to secondary free model on rate limit 429
+      if (isFallbackEligibleError(err)) {
+        activeModel = primaryModel !== PRIMARY_MODEL ? PRIMARY_MODEL : FALLBACK_MODEL;
         resp = await withPromiseTimeout(
           ai.models.generateContent({
-            model: FALLBACK_MODEL,
+            model: activeModel,
             contents: promptText,
             config: {
               systemInstruction,
@@ -452,7 +521,7 @@ Order Tracking Context: ${trackingNotice}`;
         row: {
           id: ticketId,
           source: 'agent_b',
-          customer_uid: body.customerUid || null,
+          customer_uid: verifiedCustomerUid,
           customer_name: (body.customerName || 'Store Visitor').slice(0, 120),
           customer_contact: (body.customerContact || '').slice(0, 160),
           order_number: cleanOrderNum ? cleanOrderNum.slice(0, 40) : null,
@@ -470,7 +539,7 @@ Order Tracking Context: ${trackingNotice}`;
       recommendedProductIds: parsed.recommendedProductIds || [],
       needsSupportTicket: Boolean(parsed.needsSupportTicket),
       ticketId,
-      model: primaryModel,
+      model: activeModel,
     });
   } catch (error) {
     if (isMockFallbackAllowed(env, reqHost)) {

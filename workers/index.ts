@@ -1,3 +1,4 @@
+import { handleAdminMutationOrQuery } from './adminApi';
 import { handleAgentA } from './agentA';
 import { handleAgentB, phonesMatchForTracking } from './agentB';
 import {
@@ -22,7 +23,18 @@ import {
   readCachedJson,
   writeCachedJson,
 } from './cacheHelper';
+import { dispatchTransactionalEmail } from './emailService';
 import { handleMetaCapi } from './metaCapi';
+import { buildOrderInvoicePdfBytes } from './pdfInvoice';
+import {
+  checkDistributedRateLimit,
+  rateLimitExceededResponse,
+} from './rateLimit';
+import {
+  getSslCommerzConfigStatus,
+  handleSslCommerzCallback,
+  initiateSslCommerzSession,
+} from './sslcommerz';
 import {
   calculateShippingFee,
   evaluatePromoCode,
@@ -30,16 +42,28 @@ import {
   isCosmeticsCategory,
   resolveColorHex,
   type Category,
+  type Order,
   type ProductColorOption,
   type ProductVariant,
   type PromoCode,
 } from '../src/lib/commerce';
-import { DEFAULT_PROMO_CODES } from '../src/lib/defaultSeed';
-
-const rateMap = new Map<string, { count: number; resetAt: number }>();
+import {
+  DEFAULT_CATEGORIES,
+  DEFAULT_PRODUCTS,
+  DEFAULT_PROMO_CODES,
+  DEFAULT_PROMO_PAGES,
+} from '../src/lib/defaultSeed';
+import { buildRobotsTxt, buildXmlSitemap } from '../src/lib/seo';
 
 const NO_STORE_HEADERS = {
   'Cache-Control': 'private, no-store',
+};
+
+const SECURITY_HEADERS: Record<string, string> = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'SAMEORIGIN',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
 };
 
 interface BufferedAnalyticsEvent {
@@ -51,28 +75,6 @@ interface BufferedAnalyticsEvent {
 }
 
 const workerAnalyticsBuffer: BufferedAnalyticsEvent[] = [];
-
-function checkEdgeRateLimit(ip: string, bucket: string, max: number, windowMs: number): boolean {
-  const now = Date.now();
-  if (rateMap.size >= 2000) {
-    for (const [k, v] of rateMap.entries()) {
-      if (now > v.resetAt) rateMap.delete(k);
-    }
-    if (rateMap.size >= 5000) {
-      rateMap.clear();
-    }
-  }
-
-  const key = `${bucket}:${ip}`;
-  const entry = rateMap.get(key);
-  if (!entry || now > entry.resetAt) {
-    rateMap.set(key, { count: 1, resetAt: now + windowMs });
-    return true;
-  }
-  if (entry.count >= max) return false;
-  entry.count += 1;
-  return true;
-}
 
 function resolveCorsHeaders(request: Request, env: WorkerEnv): Record<string, string> {
   const origin = request.headers.get('Origin');
@@ -89,7 +91,7 @@ function resolveCorsHeaders(request: Request, env: WorkerEnv): Record<string, st
 
   return {
     'Access-Control-Allow-Origin': allowOrigin,
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
     Vary: 'Origin',
   };
@@ -97,6 +99,9 @@ function resolveCorsHeaders(request: Request, env: WorkerEnv): Record<string, st
 
 function attachCors(response: Response, cors: Record<string, string>): Response {
   const headers = new Headers(response.headers);
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
+    if (!headers.has(k)) headers.set(k, v);
+  }
   for (const [k, v] of Object.entries(cors)) headers.set(k, v);
   return new Response(response.body, {
     status: response.status,
@@ -283,6 +288,61 @@ function generateOrderNumber(): string {
   return `FC-${yr}-${rand}`;
 }
 
+export function validatePaymentSubmission(params: {
+  paymentMethod?: string;
+  paymentReference?: string;
+  customerEmail?: string;
+  idempotencyKey?: string;
+  sslcommerzConfigured?: boolean;
+  cmsPaymentConfig?: {
+    methods?: Record<string, { enabled?: boolean; apiConnectionStatus?: string }>;
+  };
+}): { ok: true } | { ok: false; error: string } {
+  const email = (params.customerEmail || '').trim();
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return { ok: false, error: 'Please provide a valid customer email address.' };
+  }
+
+  const idem = (params.idempotencyKey || '').trim();
+  if (idem && !/^[a-zA-Z0-9_-]{4,100}$/.test(idem)) {
+    return { ok: false, error: 'Invalid checkout idempotency key.' };
+  }
+
+  const method = params.paymentMethod;
+  const methodCfg = method ? params.cmsPaymentConfig?.methods?.[method] : undefined;
+  if (methodCfg && methodCfg.enabled === false) {
+    return { ok: false, error: 'Selected payment method is currently disabled.' };
+  }
+  if (method === 'card') {
+    const gatewayReady =
+      params.sslcommerzConfigured === true ||
+      methodCfg?.apiConnectionStatus === 'configured';
+    if (!gatewayReady) {
+      return {
+        ok: false,
+        error:
+          'Online card payment gateway is not configured yet. Please select Cash on Delivery or Mobile Wallet.',
+      };
+    }
+  }
+  if (method === 'bkash' || method === 'nagad' || method === 'rocket') {
+    const ref = (params.paymentReference || '').trim();
+    if (ref.length < 4) {
+      return {
+        ok: false,
+        error: 'Please enter your Transaction ID or sender number (at least 4 characters).',
+      };
+    }
+  }
+  return { ok: true };
+}
+
+function isValidOptionalIsoDate(raw: string | null): boolean {
+  if (!raw) return true;
+  if (raw.length > 40) return false;
+  return !Number.isNaN(Date.parse(raw));
+}
+
 async function handleOrderPlace(
   request: Request,
   env: WorkerEnv,
@@ -352,6 +412,21 @@ async function handleOrderPlace(
   if (customerName.length < 2 || customerPhone.replace(/\D+/g, '').length < 6 || address.length < 5 || !city || !shippingZone || !validPayment) {
     return Response.json(
       { error: 'Please provide complete customer delivery and payment details.' },
+      { status: 400, headers: NO_STORE_HEADERS }
+    );
+  }
+
+  const sslczStatus = getSslCommerzConfigStatus(env);
+  const basicPaymentValidation = validatePaymentSubmission({
+    paymentMethod,
+    paymentReference: body.paymentReference,
+    customerEmail,
+    idempotencyKey: body.idempotencyKey,
+    sslcommerzConfigured: sslczStatus.configured,
+  });
+  if (!basicPaymentValidation.ok) {
+    return Response.json(
+      { error: basicPaymentValidation.error },
       { status: 400, headers: NO_STORE_HEADERS }
     );
   }
@@ -563,6 +638,22 @@ async function handleOrderPlace(
   }
 
   const cmsVal = ((dbSettings?.value as Record<string, unknown> | undefined)?.cms || {}) as Record<string, unknown>;
+  const cmsPaymentValidation = validatePaymentSubmission({
+    paymentMethod,
+    paymentReference: body.paymentReference,
+    customerEmail,
+    idempotencyKey: body.idempotencyKey,
+    sslcommerzConfigured: sslczStatus.configured,
+    cmsPaymentConfig: cmsVal.paymentConfig as {
+      methods?: Record<string, { enabled?: boolean; apiConnectionStatus?: string }>;
+    },
+  });
+  if (!cmsPaymentValidation.ok) {
+    return Response.json(
+      { error: cmsPaymentValidation.error },
+      { status: 400, headers: NO_STORE_HEADERS }
+    );
+  }
   const dhakaFee = Math.max(0, Number(cmsVal.dhakaDeliveryFee ?? 70));
   const outsideFee = Math.max(0, Number(cmsVal.outsideDhakaDeliveryFee ?? 130));
   const freeThreshold = Math.max(0, Number(cmsVal.freeShippingThreshold ?? 5000));
@@ -599,7 +690,9 @@ async function handleOrderPlace(
     paymentMethod === 'cod'
       ? 'pending_cod'
       : paymentMethod === 'card'
-        ? 'gateway_not_integrated'
+        ? sslczStatus.configured
+          ? 'awaiting_gateway'
+          : 'gateway_not_integrated'
         : 'manual_unverified';
 
   const rpcRes = await supabaseServiceRpc<Record<string, unknown>>(
@@ -642,16 +735,165 @@ async function handleOrderPlace(
   }
 
   await purgeStorefrontCaches(ctx);
+  const placedOrder = rpcRes.data as unknown as Order;
+  if (!placedOrder.invoiceNumber && placedOrder.orderNumber) {
+    placedOrder.invoiceNumber = `INV-${placedOrder.orderNumber}`;
+  }
+
+  const appOrigin = (env.APP_URL || new URL(request.url).origin).replace(/\/+$/, '');
+
+  if (placedOrder.customerEmail && !rpcRes.data.duplicate) {
+    const emailTask = dispatchTransactionalEmail({
+      template: 'order_placed',
+      order: placedOrder,
+      appUrl: appOrigin,
+      env,
+    }).catch(() => undefined);
+    if (ctx?.waitUntil) ctx.waitUntil(emailTask);
+    else await emailTask;
+  }
+
   logWorkerEvent('info', 'checkout_order_placed', {
-    orderNumber: rpcRes.data.orderNumber,
+    orderNumber: placedOrder.orderNumber,
     duplicate: Boolean(rpcRes.data.duplicate),
-    totalBDT: rpcRes.data.totalBDT,
+    totalBDT: placedOrder.totalBDT,
   });
 
+  if (paymentMethod === 'card' && sslczStatus.configured) {
+    const sessionRes = await initiateSslCommerzSession({
+      order: placedOrder,
+      appOrigin,
+      env,
+    });
+    if (!sessionRes.ok) {
+      return Response.json(
+        {
+          ok: false,
+          error: sessionRes.error,
+          order: placedOrder,
+        },
+        { status: sessionRes.status, headers: NO_STORE_HEADERS }
+      );
+    }
+    return Response.json(
+      {
+        ok: true,
+        order: placedOrder,
+        gatewayUrl: sessionRes.gatewayUrl,
+        paymentGateway: 'sslcommerz',
+        tranId: sessionRes.tranId,
+      },
+      { status: rpcRes.data.duplicate ? 200 : 201, headers: NO_STORE_HEADERS }
+    );
+  }
+
   return Response.json(
-    { ok: true, order: rpcRes.data },
+    { ok: true, order: placedOrder },
     { status: rpcRes.data.duplicate ? 200 : 201, headers: NO_STORE_HEADERS }
   );
+}
+
+async function handleOrderInvoicePdf(request: Request, env: WorkerEnv): Promise<Response> {
+  const reqHost = resolveRequestMockHostname(request);
+  const body = (await request.json().catch(() => ({}))) as {
+    orderNumber?: string;
+    phone?: string;
+    mockOrder?: Order;
+  };
+  const orderNumber = (body.orderNumber || '').trim().toUpperCase();
+  const phone = (body.phone || '').trim();
+
+  if (!/^FC-[0-9]{4}-[0-9]{4,8}$/.test(orderNumber)) {
+    return Response.json(
+      { error: 'Valid order number (e.g. FC-2026-10421) is required.' },
+      { status: 400, headers: NO_STORE_HEADERS }
+    );
+  }
+
+  let verifiedOrder: Order | null = null;
+  if (hasSupabaseServiceRole(env)) {
+    const row = await supabaseRestGetOne(
+      'orders',
+      `order_number=eq.${encodeURIComponent(orderNumber)}&select=*`,
+      env
+    );
+    if (row) {
+      const authHeader = request.headers.get('Authorization');
+      const authUser = authHeader
+        ? await verifySupabaseToken(authHeader, env, reqHost).catch(() => null)
+        : null;
+      const matchesUid =
+        Boolean(authUser && row.customer_uid && authUser.uid === String(row.customer_uid));
+      const matchesPhone =
+        phone.replace(/\D+/g, '').length >= 6 &&
+        phonesMatchForTracking(phone, String(row.customer_phone || ''));
+      if (!matchesUid && !matchesPhone) {
+        return Response.json(
+          { error: 'Order not found or authorization failed.' },
+          { status: 403, headers: NO_STORE_HEADERS }
+        );
+      }
+      verifiedOrder = {
+        id: String(row.id || ''),
+        orderNumber: String(row.order_number || orderNumber),
+        invoiceNumber:
+          typeof row.invoice_number === 'string' && row.invoice_number
+            ? row.invoice_number
+            : `INV-${orderNumber}`,
+        customerUid: typeof row.customer_uid === 'string' ? row.customer_uid : null,
+        customerName: String(row.customer_name || ''),
+        customerPhone: String(row.customer_phone || ''),
+        customerEmail: typeof row.customer_email === 'string' ? row.customer_email : undefined,
+        address: String(row.address || ''),
+        city: String(row.city || ''),
+        shippingZone: row.shipping_zone === 'outside_dhaka' ? 'outside_dhaka' : 'dhaka',
+        items: Array.isArray(row.items) ? (row.items as Order['items']) : [],
+        subtotalBDT: Number(row.subtotal_bdt || 0),
+        discountBDT: Number(row.discount_bdt || 0),
+        promoCode: typeof row.promo_code === 'string' ? row.promo_code : undefined,
+        deliveryFeeBDT: Number(row.delivery_fee_bdt || 0),
+        totalBDT: Number(row.total_bdt || 0),
+        paymentMethod: String(row.payment_method || 'cod') as Order['paymentMethod'],
+        paymentReference:
+          typeof row.payment_reference === 'string' ? row.payment_reference : undefined,
+        paymentVerificationStatus: String(
+          row.payment_verification_status || 'pending_cod'
+        ) as Order['paymentVerificationStatus'],
+        paymentGateway: typeof row.payment_gateway === 'string' ? row.payment_gateway : undefined,
+        paymentTxId: typeof row.payment_tx_id === 'string' ? row.payment_tx_id : undefined,
+        paidAt: typeof row.paid_at === 'string' ? row.paid_at : undefined,
+        status: String(row.status || 'pending') as Order['status'],
+        notes: typeof row.notes === 'string' ? row.notes : undefined,
+        createdAt: String(row.created_at || new Date().toISOString()),
+      };
+    }
+  } else if (isMockFallbackAllowed(env, reqHost) && body.mockOrder) {
+    if (body.mockOrder.orderNumber?.toUpperCase() === orderNumber) {
+      const matchesPhone =
+        phone.replace(/\D+/g, '').length >= 6 &&
+        phonesMatchForTracking(phone, String(body.mockOrder.customerPhone || ''));
+      if (matchesPhone) {
+        verifiedOrder = body.mockOrder;
+      }
+    }
+  }
+
+  if (!verifiedOrder) {
+    return Response.json(
+      { error: 'Order not found or authorization failed.' },
+      { status: 403, headers: NO_STORE_HEADERS }
+    );
+  }
+
+  const pdfBytes = buildOrderInvoicePdfBytes(verifiedOrder);
+  return new Response(pdfBytes as unknown as BodyInit, {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': `attachment; filename="FUGLU-Invoice-${verifiedOrder.orderNumber}.pdf"`,
+      'Cache-Control': 'private, no-store',
+    },
+  });
 }
 
 async function handleOrderTrack(request: Request, env: WorkerEnv): Promise<Response> {
@@ -906,6 +1148,9 @@ async function handleAnalyticsSummary(request: Request, env: WorkerEnv): Promise
   const url = new URL(request.url);
   const fromParam = url.searchParams.get('from');
   const toParam = url.searchParams.get('to');
+  if (!isValidOptionalIsoDate(fromParam) || !isValidOptionalIsoDate(toParam)) {
+    return Response.json({ error: 'Invalid ISO date filter parameter.' }, { status: 400, headers: NO_STORE_HEADERS });
+  }
 
   if (hasSupabaseServiceRole(env)) {
     const rpcRes = await supabaseServiceRpc<Record<string, unknown>>(
@@ -1055,6 +1300,9 @@ async function handleAdminAnalyticsReport(request: Request, env: WorkerEnv): Pro
   const url = new URL(request.url);
   const fromParam = url.searchParams.get('from');
   const toParam = url.searchParams.get('to');
+  if (!isValidOptionalIsoDate(fromParam) || !isValidOptionalIsoDate(toParam)) {
+    return Response.json({ error: 'Invalid ISO date filter parameter.' }, { status: 400, headers: NO_STORE_HEADERS });
+  }
 
   const [orderAnalyticsRes, trafficRes] = await Promise.all([
     supabaseServiceRpc<Record<string, unknown>>(
@@ -1125,9 +1373,90 @@ export async function handleWorkerRequest(
     request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
     'local';
 
+  if (url.pathname === '/robots.txt' && request.method === 'GET') {
+    return attachCors(
+      new Response(buildRobotsTxt(url.origin), {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'public, max-age=3600',
+        },
+      }),
+      cors
+    );
+  }
+
+  if (
+    (url.pathname === '/sitemap.xml' || url.pathname === '/api/sitemap.xml') &&
+    request.method === 'GET'
+  ) {
+    let categories: Array<{ slug: string; isActive?: boolean }> = [];
+    let products: Array<{ slug: string; isActive?: boolean; updatedAt?: string; createdAt?: string }> = [];
+    let promos: Array<{ slug: string; isPublished?: boolean }> = [];
+
+    if (env.SUPABASE_URL && (env.SUPABASE_ANON_KEY || env.SUPABASE_SERVICE_ROLE_KEY)) {
+      const [dbCats, dbProds, dbPromos] = await Promise.all([
+        supabaseRestSelect(
+          'categories',
+          'select=slug,is_active&is_active=eq.true&limit=100',
+          env
+        ).catch(() => []),
+        supabaseRestSelect(
+          'products',
+          'select=slug,is_active,updated_at,created_at&is_active=eq.true&limit=250',
+          env
+        ).catch(() => []),
+        supabaseRestSelect(
+          'promo_pages',
+          'select=slug,is_published&is_published=eq.true&limit=50',
+          env
+        ).catch(() => []),
+      ]);
+      categories = dbCats.map((c) => ({
+        slug: String(c.slug || ''),
+        isActive: c.is_active !== false,
+      }));
+      products = dbProds.map((p) => ({
+        slug: String(p.slug || ''),
+        isActive: p.is_active !== false,
+        updatedAt: typeof p.updated_at === 'string' ? p.updated_at : undefined,
+        createdAt: typeof p.created_at === 'string' ? p.created_at : undefined,
+      }));
+      promos = dbPromos.map((pr) => ({
+        slug: String(pr.slug || ''),
+        isPublished: pr.is_published !== false,
+      }));
+    } else if (isMockFallbackAllowed(env, resolveRequestMockHostname(request))) {
+      categories = DEFAULT_CATEGORIES;
+      products = DEFAULT_PRODUCTS;
+      promos = DEFAULT_PROMO_PAGES;
+    }
+
+    return attachCors(
+      new Response(buildXmlSitemap({ origin: url.origin, categories, products, promoPages: promos }), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/xml; charset=utf-8',
+          'Cache-Control': 'public, max-age=1800, s-maxage=3600',
+        },
+      }),
+      cors
+    );
+  }
+
   if (url.pathname === '/api/health' && request.method === 'GET') {
     return attachCors(
-      Response.json({ ok: true, runtime: 'fuglu-cloudflare-worker', geminiModel: 'gemini-4-hydrogen' }),
+      Response.json({
+        ok: true,
+        runtime: 'fuglu-cloudflare-worker',
+        geminiModel: env.GEMINI_MODEL || 'gemini-4-hydrogen',
+        sslcommerz: getSslCommerzConfigStatus(env),
+        emailConfigured: Boolean(
+          (env.RESEND_API_KEY || '').trim() ||
+            (env.POSTMARK_SERVER_TOKEN || '').trim() ||
+            (env.EMAIL_WEBHOOK_URL || '').trim()
+        ),
+      }),
       cors
     );
   }
@@ -1140,10 +1469,32 @@ export async function handleWorkerRequest(
     return attachCors(await handleStorefrontPurge(request, env, ctx), cors);
   }
 
+  if (url.pathname.startsWith('/api/payments/sslcommerz/')) {
+    const action = url.pathname.replace('/api/payments/sslcommerz/', '') as
+      | 'success'
+      | 'fail'
+      | 'cancel'
+      | 'ipn';
+    if (
+      (action === 'success' || action === 'fail' || action === 'cancel' || action === 'ipn') &&
+      (request.method === 'POST' || request.method === 'GET')
+    ) {
+      return attachCors(await handleSslCommerzCallback(request, action, env), cors);
+    }
+  }
+
   if (url.pathname === '/api/orders/place' && request.method === 'POST') {
-    if (!checkEdgeRateLimit(ip, 'orders-place', 15, 60_000)) {
+    const rl = await checkDistributedRateLimit({
+      ip,
+      bucket: 'orders-place',
+      max: 15,
+      windowSeconds: 60,
+      env,
+      ctx,
+    });
+    if (!rl.allowed) {
       return attachCors(
-        Response.json({ error: 'Too many checkout attempts. Please wait a moment.' }, { status: 429, headers: NO_STORE_HEADERS }),
+        rateLimitExceededResponse(rl, 'Too many checkout attempts. Please wait a moment.', NO_STORE_HEADERS),
         cors
       );
     }
@@ -1151,19 +1502,53 @@ export async function handleWorkerRequest(
   }
 
   if (url.pathname === '/api/orders/track' && request.method === 'POST') {
-    if (!checkEdgeRateLimit(ip, 'orders-track', 30, 60_000)) {
+    const rl = await checkDistributedRateLimit({
+      ip,
+      bucket: 'orders-track',
+      max: 30,
+      windowSeconds: 60,
+      env,
+      ctx,
+    });
+    if (!rl.allowed) {
       return attachCors(
-        Response.json({ error: 'Too many order lookup requests.' }, { status: 429, headers: NO_STORE_HEADERS }),
+        rateLimitExceededResponse(rl, 'Too many order lookup requests.', NO_STORE_HEADERS),
         cors
       );
     }
     return attachCors(await handleOrderTrack(request, env), cors);
   }
 
-  if (url.pathname === '/api/support/ticket' && request.method === 'POST') {
-    if (!checkEdgeRateLimit(ip, 'support-ticket', 10, 60_000)) {
+  if (url.pathname === '/api/orders/invoice' && request.method === 'POST') {
+    const rl = await checkDistributedRateLimit({
+      ip,
+      bucket: 'orders-invoice',
+      max: 25,
+      windowSeconds: 60,
+      env,
+      ctx,
+    });
+    if (!rl.allowed) {
       return attachCors(
-        Response.json({ error: 'Too many support submissions.' }, { status: 429, headers: NO_STORE_HEADERS }),
+        rateLimitExceededResponse(rl, 'Too many invoice download requests.', NO_STORE_HEADERS),
+        cors
+      );
+    }
+    return attachCors(await handleOrderInvoicePdf(request, env), cors);
+  }
+
+  if (url.pathname === '/api/support/ticket' && request.method === 'POST') {
+    const rl = await checkDistributedRateLimit({
+      ip,
+      bucket: 'support-ticket',
+      max: 10,
+      windowSeconds: 60,
+      env,
+      ctx,
+    });
+    if (!rl.allowed) {
+      return attachCors(
+        rateLimitExceededResponse(rl, 'Too many support submissions.', NO_STORE_HEADERS),
         cors
       );
     }
@@ -1171,42 +1556,89 @@ export async function handleWorkerRequest(
   }
 
   if (url.pathname === '/api/agent-a' && request.method === 'POST') {
-    if (!checkEdgeRateLimit(ip, 'agent-a', 30, 60_000)) {
-      return attachCors(Response.json({ error: 'Rate limit exceeded.' }, { status: 429 }), cors);
+    const rl = await checkDistributedRateLimit({
+      ip,
+      bucket: 'agent-a',
+      max: 30,
+      windowSeconds: 60,
+      env,
+      ctx,
+    });
+    if (!rl.allowed) {
+      return attachCors(rateLimitExceededResponse(rl, 'Rate limit exceeded.', NO_STORE_HEADERS), cors);
     }
     return attachCors(await handleAgentA(request, env, ctx), cors);
   }
 
   if (url.pathname === '/api/agent-b' && request.method === 'POST') {
-    if (!checkEdgeRateLimit(ip, 'agent-b', 25, 60_000)) {
-      return attachCors(Response.json({ error: 'Too many chat requests.' }, { status: 429 }), cors);
+    const rl = await checkDistributedRateLimit({
+      ip,
+      bucket: 'agent-b',
+      max: 25,
+      windowSeconds: 60,
+      env,
+      ctx,
+    });
+    if (!rl.allowed) {
+      return attachCors(rateLimitExceededResponse(rl, 'Too many chat requests.', NO_STORE_HEADERS), cors);
     }
     return attachCors(await handleAgentB(request, env, ctx), cors);
   }
 
   if (url.pathname === '/api/tracking/meta-capi' && request.method === 'POST') {
-    if (!checkEdgeRateLimit(ip, 'meta-capi', 60, 60_000)) {
-      return attachCors(Response.json({ error: 'Rate limit exceeded.' }, { status: 429 }), cors);
+    const rl = await checkDistributedRateLimit({
+      ip,
+      bucket: 'meta-capi',
+      max: 60,
+      windowSeconds: 60,
+      env,
+      ctx,
+    });
+    if (!rl.allowed) {
+      return attachCors(rateLimitExceededResponse(rl, 'Rate limit exceeded.', NO_STORE_HEADERS), cors);
     }
     return attachCors(await handleMetaCapi(request, env), cors);
   }
 
   if (url.pathname === '/api/promo/validate' && request.method === 'POST') {
-    if (!checkEdgeRateLimit(ip, 'promo-validate', 40, 60_000)) {
-      return attachCors(Response.json({ error: 'Too many promo checks.' }, { status: 429 }), cors);
+    const rl = await checkDistributedRateLimit({
+      ip,
+      bucket: 'promo-validate',
+      max: 40,
+      windowSeconds: 60,
+      env,
+      ctx,
+    });
+    if (!rl.allowed) {
+      return attachCors(rateLimitExceededResponse(rl, 'Too many promo checks.', NO_STORE_HEADERS), cors);
     }
     return attachCors(await handlePromoValidate(request, env), cors);
   }
 
   if (url.pathname === '/api/analytics/track' && request.method === 'POST') {
-    if (!checkEdgeRateLimit(ip, 'analytics-track', 120, 60_000)) {
-      return attachCors(Response.json({ error: 'Rate limit exceeded.' }, { status: 429 }), cors);
+    const rl = await checkDistributedRateLimit({
+      ip,
+      bucket: 'analytics-track',
+      max: 120,
+      windowSeconds: 60,
+      env,
+      ctx,
+    });
+    if (!rl.allowed) {
+      return attachCors(rateLimitExceededResponse(rl, 'Rate limit exceeded.', NO_STORE_HEADERS), cors);
     }
     return attachCors(await handleAnalyticsTrack(request, env), cors);
   }
 
   if (url.pathname === '/api/analytics/summary' && request.method === 'GET') {
     return attachCors(await handleAnalyticsSummary(request, env), cors);
+  }
+
+  if (url.pathname.startsWith('/api/admin/')) {
+    const handledAdmin = await handleAdminMutationOrQuery(request, env, ctx);
+    if (handledAdmin) {
+      return attachCors(handledAdmin, cors);
+    }
   }
 
   if (url.pathname === '/api/admin/orders' && request.method === 'GET') {
@@ -1226,8 +1658,16 @@ export async function handleWorkerRequest(
   }
 
   if (url.pathname === '/api/telemetry/client-error' && request.method === 'POST') {
-    if (!checkEdgeRateLimit(ip, 'client-error', 20, 60_000)) {
-      return attachCors(Response.json({ ok: false }, { status: 429 }), cors);
+    const rl = await checkDistributedRateLimit({
+      ip,
+      bucket: 'client-error',
+      max: 20,
+      windowSeconds: 60,
+      env,
+      ctx,
+    });
+    if (!rl.allowed) {
+      return attachCors(rateLimitExceededResponse(rl, 'Too many telemetry events.', NO_STORE_HEADERS), cors);
     }
     return attachCors(await handleClientErrorTelemetry(request), cors);
   }

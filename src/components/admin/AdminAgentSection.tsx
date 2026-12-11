@@ -1,8 +1,9 @@
-import { useState, type FormEvent, type RefObject } from 'react';
+import { useEffect, useState, type ChangeEvent, type FormEvent, type RefObject } from 'react';
 import {
   Bot,
   Cpu,
   Film,
+  ImagePlus,
   MessageSquareHeart,
   ShieldCheck,
   Sparkles,
@@ -14,6 +15,7 @@ import type {
   Language,
   Product,
 } from '../../lib/commerce';
+import { validateMediaUploadFile } from '../../lib/supabaseStorage';
 
 export interface GeneratedSeoPack {
   titleBn: string;
@@ -25,6 +27,23 @@ export interface GeneratedSeoPack {
   seoTitle: string;
   seoDescription: string;
   tags: string[];
+}
+
+export interface AnalyzedProductDraft {
+  titleEn: string;
+  titleBn: string;
+  shortDescriptionEn: string;
+  shortDescriptionBn: string;
+  longDescriptionEn: string;
+  longDescriptionBn: string;
+  category: string;
+  color: string;
+  pattern: string;
+  material: string;
+  style: string;
+  seoTags: string[];
+  suggestedPriceBDT: number;
+  imageUrl?: string;
 }
 
 interface AdminAgentSectionProps {
@@ -48,6 +67,13 @@ interface AdminAgentSectionProps {
   generatedSeoPack: GeneratedSeoPack | null;
   onGenerateSeoPack: (e: FormEvent) => Promise<void>;
   onApplySeoPackToProductForm: (pack: GeneratedSeoPack) => void;
+  onAnalyzeProductImage?: (params: {
+    imageUrl?: string;
+    imageBase64?: string;
+    priceHint?: number;
+    categoryHint?: string;
+  }) => Promise<AnalyzedProductDraft | null>;
+  onApplyAnalyzedDraftToProductForm?: (draft: AnalyzedProductDraft) => void;
   renderingReel: boolean;
   videoUrl: string;
   canvasRef: RefObject<HTMLCanvasElement | null>;
@@ -83,12 +109,39 @@ export function AdminAgentSection({
   generatedSeoPack,
   onGenerateSeoPack,
   onApplySeoPackToProductForm,
+  onAnalyzeProductImage,
+  onApplyAnalyzedDraftToProductForm,
   renderingReel,
   videoUrl,
   canvasRef,
   onRenderPromoReel,
 }: AdminAgentSectionProps) {
   const [agentInstruction, setAgentInstruction] = useState('');
+  const [runtimeModel, setRuntimeModel] = useState('gemini-4-hydrogen');
+  const [draftImageUrl, setDraftImageUrl] = useState('');
+  const [draftImageBase64, setDraftImageBase64] = useState('');
+  const [draftImageFileName, setDraftImageFileName] = useState('');
+  const [draftPriceHint, setDraftPriceHint] = useState('');
+  const [draftCategoryHint, setDraftCategoryHint] = useState('Three Piece');
+  const [draftError, setDraftError] = useState('');
+  const [analyzedDraft, setAnalyzedDraft] = useState<AnalyzedProductDraft | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/health')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { geminiModel?: string } | null) => {
+        if (active && data?.geminiModel) {
+          setRuntimeModel(data.geminiModel);
+        }
+      })
+      .catch(() => {
+        // Non-blocking runtime label lookup
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   function togglePermission(key: AgentPermissionKey, checked: boolean) {
     setAgentConfig({
@@ -104,6 +157,51 @@ export function AdminAgentSection({
     });
   }
 
+  function handleDraftFileChange(e: ChangeEvent<HTMLInputElement>) {
+    setDraftError('');
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const check = validateMediaUploadFile(file);
+    if (!check.ok) {
+      setDraftError(check.error || 'Unsupported image file.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setDraftImageBase64(reader.result);
+        setDraftImageFileName(file.name);
+        setDraftImageUrl('');
+      }
+    };
+    reader.readAsDataURL(file);
+  }
+
+  async function handleRunImageDraft(e: FormEvent) {
+    e.preventDefault();
+    if (!onAnalyzeProductImage) return;
+    setDraftError('');
+    if (!draftImageUrl.trim() && !draftImageBase64) {
+      setDraftError('Provide an image URL or upload a PNG/JPEG/WebP image first.');
+      return;
+    }
+    const parsedPrice = draftPriceHint ? Number(draftPriceHint) : undefined;
+    try {
+      const result = await onAnalyzeProductImage({
+        imageUrl: draftImageUrl.trim() || undefined,
+        imageBase64: draftImageBase64 || undefined,
+        priceHint:
+          parsedPrice && Number.isFinite(parsedPrice) && parsedPrice > 0 ? parsedPrice : undefined,
+        categoryHint: draftCategoryHint,
+      });
+      if (result) {
+        setAnalyzedDraft(result);
+      }
+    } catch (err) {
+      setDraftError(err instanceof Error ? err.message : 'Image analysis failed.');
+    }
+  }
+
   return (
     <div className="space-y-8">
       {/* SECTION 01 + 02: CLOUDFLARE WORKERS GEMINI RUNTIME & AGENT B */}
@@ -113,7 +211,7 @@ export function AdminAgentSection({
             <div className="space-y-1">
               <div className="text-[11px] uppercase tracking-[0.18em] text-[#8F6E2C] font-sans-ui font-semibold flex items-center gap-1.5">
                 <Cpu className="w-3.5 h-3.5" />
-                <span>01 · Edge Worker Runtime (Gemini Free Tier)</span>
+                <span>01 · Edge Worker Runtime (Gemini API)</span>
               </div>
               <h2 className="font-display text-xl font-semibold text-[#11110F]">
                 {lang === 'bn'
@@ -133,7 +231,7 @@ export function AdminAgentSection({
 
           <div className="p-4 rounded-xl bg-[#F3EEE3] border border-[#11110F]/10 space-y-2 text-xs text-[#5C574E] leading-relaxed">
             <div>
-              Model: <span className="font-mono-num text-[#8F6E2C] font-semibold">gemini-4-hydrogen</span> (Serverless Edge via{' '}
+              Model: <span className="font-mono-num text-[#8F6E2C] font-semibold">{runtimeModel}</span> (Serverless Edge via{' '}
               <span className="font-mono-num text-[#11110F]">/api/agent-a</span> &{' '}
               <span className="font-mono-num text-[#11110F]">/api/agent-b</span>)
             </div>
@@ -409,6 +507,127 @@ export function AdminAgentSection({
           )}
         </div>
       </div>
+
+      {/* SECTION 04: AI PRODUCT DRAFTER FROM IMAGE */}
+      {onAnalyzeProductImage && (
+        <form onSubmit={handleRunImageDraft} className="atelier-panel border-[#C8A45D]/40 p-6 space-y-4">
+          <div className="border-b border-[#11110F]/10 pb-3">
+            <div className="text-[11px] uppercase tracking-[0.18em] text-[#8F6E2C] font-sans-ui font-semibold flex items-center gap-1.5">
+              <ImagePlus className="w-3.5 h-3.5" />
+              <span>04 · AI Vision Product Drafter</span>
+            </div>
+            <h3 className="font-display text-xl font-semibold text-[#11110F]">
+              Draft Bilingual Product Listing from Image (`analyze_product_image`)
+            </h3>
+            <p className="text-xs text-[#5C574E] mt-1">
+              Extracts bilingual titles, descriptions, color, fabric/material, style, and SEO tags
+              into a draft saved with <span className="font-mono-num">is_active = false</span>.
+            </p>
+          </div>
+
+          {draftError && (
+            <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+              {draftError}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+            <div className="md:col-span-5">
+              <label className="block text-xs text-[#5A5750] mb-1.5">
+                Public Image URL (HTTPS)
+              </label>
+              <input
+                value={draftImageUrl}
+                onChange={(e) => {
+                  setDraftImageUrl(e.target.value);
+                  if (e.target.value) {
+                    setDraftImageBase64('');
+                    setDraftImageFileName('');
+                  }
+                }}
+                placeholder="https://example.com/three-piece-emerald.jpg"
+                className="atelier-input text-xs py-2 font-mono-num"
+              />
+            </div>
+            <div className="md:col-span-3">
+              <label className="block text-xs text-[#5A5750] mb-1.5">Or Upload Image (PNG/JPG/WebP)</label>
+              <label className="atelier-btn-secondary w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs cursor-pointer">
+                <ImagePlus className="w-3.5 h-3.5 text-[#8F6E2C]" />
+                <span className="truncate">{draftImageFileName || 'Choose File (<5MB)'}</span>
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  className="hidden"
+                  onChange={handleDraftFileChange}
+                />
+              </label>
+            </div>
+            <div className="md:col-span-2">
+              <label className="block text-xs text-[#5A5750] mb-1.5">Price Hint (BDT)</label>
+              <input
+                type="number"
+                min={1}
+                max={5000000}
+                value={draftPriceHint}
+                onChange={(e) => setDraftPriceHint(e.target.value)}
+                placeholder="Auto"
+                className="atelier-input text-xs py-2 font-mono-num"
+              />
+            </div>
+            <div className="md:col-span-2">
+              <label className="block text-xs text-[#5A5750] mb-1.5">Category Hint</label>
+              <select
+                aria-label="Draft product category hint"
+                value={draftCategoryHint}
+                onChange={(e) => setDraftCategoryHint(e.target.value)}
+                className="atelier-input text-xs py-2"
+              >
+                <option value="Three Piece">Three Piece</option>
+                <option value="Shoes">Shoes</option>
+                <option value="Cosmetics">Cosmetics</option>
+              </select>
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            disabled={aiBusy || (!draftImageUrl.trim() && !draftImageBase64)}
+            className="atelier-btn-primary px-5 py-2.5 text-xs disabled:opacity-50"
+          >
+            {aiBusy ? 'Analyzing Product Image...' : 'Draft Product from Image'}
+          </button>
+
+          {analyzedDraft && (
+            <div className="p-4 rounded-xl bg-[#F3EEE3] border border-[#C8A45D]/45 space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#11110F]/10">
+                <div>
+                  <div className="font-semibold text-[#11110F]">{analyzedDraft.titleEn}</div>
+                  <div className="text-[#5C574E]">{analyzedDraft.titleBn}</div>
+                </div>
+                {onApplyAnalyzedDraftToProductForm && (
+                  <button
+                    type="button"
+                    onClick={() => onApplyAnalyzedDraftToProductForm(analyzedDraft)}
+                    className="px-3 py-1.5 rounded bg-[#11110F] text-[#C8A45D] font-semibold text-[11px]"
+                  >
+                    Open in Product Form
+                  </button>
+                )}
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono-num text-[11px] text-[#5C574E]">
+                <div>Color: {analyzedDraft.color}</div>
+                <div>Material: {analyzedDraft.material}</div>
+                <div>Style: {analyzedDraft.style}</div>
+                <div>Suggested: BDT {analyzedDraft.suggestedPriceBDT}</div>
+              </div>
+              <p className="text-[#11110F]">{analyzedDraft.longDescriptionEn}</p>
+              <div className="text-[#8F6E2C] font-mono-num">
+                Tags: {(analyzedDraft.seoTags || []).join(', ')}
+              </div>
+            </div>
+          )}
+        </form>
+      )}
     </div>
   );
 }

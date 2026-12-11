@@ -3,15 +3,62 @@ import { isLocalMockModeEnabled } from './supabaseService';
 // TODO: REMOVE BEFORE PRODUCTION
 import { getMockSessionRole } from './mockStore';
 
-const ALLOWED_IMAGE_TYPES = new Set([
+export const ALLOWED_RASTER_IMAGE_TYPES = new Set([
   'image/png',
   'image/jpeg',
   'image/jpg',
   'image/webp',
-  'image/svg+xml',
 ]);
 
-const MAX_BYTES = 5 * 1024 * 1024;
+export const MAX_IMAGE_UPLOAD_BYTES = 5 * 1024 * 1024;
+
+const EXT_BY_MIME: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/webp': 'webp',
+};
+
+export function validateMediaUploadFile(file: {
+  type: string;
+  size: number;
+  name?: string;
+}): { ok: boolean; error?: string; extension?: string } {
+  const mime = (file.type || '').trim().toLowerCase();
+  if (mime === 'image/svg+xml' || (file.name || '').toLowerCase().endsWith('.svg')) {
+    return {
+      ok: false,
+      error: 'SVG uploads are disabled for security. Please upload PNG, JPEG, or WebP.',
+    };
+  }
+  if (!ALLOWED_RASTER_IMAGE_TYPES.has(mime)) {
+    return {
+      ok: false,
+      error: 'Only PNG, JPEG, or WebP images are supported.',
+    };
+  }
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    return { ok: false, error: 'Selected image file is empty.' };
+  }
+  if (file.size > MAX_IMAGE_UPLOAD_BYTES) {
+    return { ok: false, error: 'Image file must be smaller than 5 MB.' };
+  }
+  return { ok: true, extension: EXT_BY_MIME[mime] || 'webp' };
+}
+
+export function sanitizeStorageFilename(name: string, extension = 'webp'): string {
+  const stripped = (name || 'media')
+    .replace(/\.[^/.]+$/, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/(^-|-$)/g, '')
+    .slice(0, 48);
+  const rand =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().slice(0, 8)
+      : Math.random().toString(36).slice(2, 10);
+  return `${Date.now()}-${rand}-${stripped || 'media'}.${extension}`;
+}
 
 // TODO: REMOVE BEFORE PRODUCTION
 function readFileAsDataUrl(file: File): Promise<string> {
@@ -30,11 +77,9 @@ export async function uploadMediaToStorage(
   file: File,
   folder: 'products' | 'categories' | 'site' | 'promos' = 'products'
 ): Promise<string> {
-  if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
-    throw new Error('Only PNG, JPEG, WebP, or SVG images are supported.');
-  }
-  if (file.size > MAX_BYTES) {
-    throw new Error('Image file must be smaller than 5 MB.');
+  const validation = validateMediaUploadFile(file);
+  if (!validation.ok) {
+    throw new Error(validation.error || 'Invalid image file.');
   }
 
   const useMock =
@@ -46,30 +91,36 @@ export async function uploadMediaToStorage(
   }
 
   if (!supabase) {
-    throw new Error('Supabase Storage is not configured.');
+    throw new Error('Authentication session is unavailable.');
   }
 
-  const safeBase = file.name
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '-')
-    .slice(0, 60);
-  const objectPath = `${folder}/${Date.now()}-${safeBase || 'media'}`;
-
-  const { error: uploadError } = await supabase.storage
-    .from(SUPABASE_MEDIA_BUCKET)
-    .upload(objectPath, file, {
-      contentType: file.type,
-      cacheControl: '31536000',
-      upsert: false,
-    });
-
-  if (uploadError) {
-    throw new Error(uploadError.message || 'Media upload to Supabase Storage failed.');
+  const { data: sessionData } = await supabase.auth.getSession().catch(() => ({
+    data: { session: null },
+  }));
+  const token = sessionData.session?.access_token;
+  if (!token) {
+    throw new Error('Admin authentication token is required to upload media.');
   }
 
-  const { data } = supabase.storage.from(SUPABASE_MEDIA_BUCKET).getPublicUrl(objectPath);
-  if (!data?.publicUrl) {
-    throw new Error('Supabase Storage did not return a public URL.');
+  const formData = new FormData();
+  formData.append('file', file, sanitizeStorageFilename(file.name, validation.extension));
+  formData.append('folder', folder);
+
+  const res = await fetch('/api/admin/media/upload', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+    body: formData,
+  });
+
+  const payload = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    url?: string;
+    error?: string;
+  };
+  if (!res.ok || !payload.url) {
+    throw new Error(payload.error || 'Server media upload verification failed.');
   }
-  return data.publicUrl;
+  return payload.url;
 }

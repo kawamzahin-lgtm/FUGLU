@@ -7,7 +7,10 @@ export type PaymentVerificationStatus =
   | 'pending_cod'
   | 'manual_unverified'
   | 'gateway_not_integrated'
-  | 'verified';
+  | 'awaiting_gateway'
+  | 'verified'
+  | 'failed'
+  | 'refunded';
 
 export interface ProductColorOption {
   name: string;
@@ -277,8 +280,38 @@ export interface Order {
   paymentMethod: PaymentMethod;
   paymentReference?: string;
   paymentVerificationStatus?: PaymentVerificationStatus;
+  invoiceNumber?: string;
+  paymentGateway?: string;
+  paymentTxId?: string;
+  paidAt?: string;
   status: OrderStatus;
   notes?: string;
+  createdAt: string;
+}
+
+export interface EmailLogRecord {
+  id: string;
+  orderNumber?: string;
+  template: string;
+  recipient: string;
+  provider: string;
+  status: 'sent' | 'failed' | 'not_configured';
+  providerMessageId?: string;
+  attempts: number;
+  lastError?: string;
+  createdAt: string;
+}
+
+export interface MediaAssetRecord {
+  id: string;
+  folder: string;
+  objectPath: string;
+  publicUrl: string;
+  mimeType: string;
+  byteSize: number;
+  width?: number;
+  height?: number;
+  altText: string;
   createdAt: string;
 }
 
@@ -386,6 +419,16 @@ export interface AdminOrderAnalyticsReport {
   }>;
 }
 
+export type AdminRole = 'super_admin' | 'admin';
+
+export interface AdminAccountRecord {
+  uid: string;
+  email: string;
+  role: AdminRole;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export interface TrackingConfig {
   metaBusinessId: string;
   metaPixelId: string;
@@ -395,6 +438,7 @@ export interface TrackingConfig {
   tiktokPixelId: string;
   tiktokAdsEnabled: boolean;
   ga4MeasurementId: string;
+  googleSiteVerification?: string;
 }
 
 export type AgentPermissionKey =

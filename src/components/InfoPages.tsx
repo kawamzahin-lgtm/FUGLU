@@ -1,8 +1,9 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Check,
   ChevronDown,
+  Download,
   Mail,
   MapPin,
   PackageCheck,
@@ -22,10 +23,12 @@ import {
 } from '../lib/commerce';
 import {
   createSupportTicket,
+  downloadOrderInvoicePdf,
   isMockStoreActive,
   trackOrderByNumber,
 } from '../lib/supabaseService';
 import { t } from '../lib/i18n';
+import { trackStoreEvent } from '../lib/metaTracking';
 import { MediaImage } from './MediaImage';
 import { ATELIER_EASE, SectionReveal } from './MotionPrimitives';
 import { OrderStatusTimeline } from './OrderStatusTimeline';
@@ -192,6 +195,8 @@ export function StaticInfoPages({ section, cms, lang, customerUid }: StaticInfoP
   const [foundOrder, setFoundOrder] = useState<OrderTrackingSummary | null>(null);
   const [lookupError, setLookupError] = useState('');
   const [lookupBusy, setLookupBusy] = useState(false);
+  const [paymentRedirectState, setPaymentRedirectState] = useState<string | null>(null);
+  const [pdfDownloading, setPdfDownloading] = useState(false);
 
   const [contactName, setContactName] = useState('');
   const [contactChannel, setContactChannel] = useState('');
@@ -201,6 +206,19 @@ export function StaticInfoPages({ section, cms, lang, customerUid }: StaticInfoP
   const [contactError, setContactError] = useState('');
   const [contactTurnstileToken, setContactTurnstileToken] = useState<string | undefined>(undefined);
   const [contactTurnstileReset, setContactTurnstileReset] = useState(0);
+
+  useEffect(() => {
+    if (section !== 'track' || typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const qOrder = params.get('order');
+    const qPayment = params.get('payment');
+    if (qOrder) {
+      setOrderLookup(qOrder.trim().toUpperCase());
+    }
+    if (qPayment) {
+      setPaymentRedirectState(qPayment.trim().toLowerCase());
+    }
+  }, [section]);
 
   async function handleTrackOrder(e: FormEvent) {
     e.preventDefault();
@@ -270,6 +288,11 @@ export function StaticInfoPages({ section, cms, lang, customerUid }: StaticInfoP
         customerContact: contactChannel,
         question: contactMessage,
         turnstileToken: contactTurnstileToken,
+      });
+      void trackStoreEvent({
+        eventName: 'Lead',
+        contentName: 'contact_form_inquiry',
+        externalId: customerUid || undefined,
       });
       setContactTicketId(ticketId);
       setContactName('');
@@ -526,6 +549,28 @@ export function StaticInfoPages({ section, cms, lang, customerUid }: StaticInfoP
               </p>
             </div>
 
+            {paymentRedirectState && (
+              <div
+                className={`p-4 rounded-xl border text-xs leading-relaxed ${
+                  paymentRedirectState === 'success'
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                    : 'bg-amber-50 border-amber-300 text-amber-900'
+                }`}
+              >
+                {paymentRedirectState === 'success'
+                  ? lang === 'bn'
+                    ? 'SSLCommerz পেমেন্ট যাচাই সম্পন্ন হয়েছে এবং অর্ডারটি কনফার্ম করা হয়েছে। ইনভয়েস PDF ডাউনলোড ও লাইভ আপডেট দেখতে চেকআউট ফোন নম্বর দিন।'
+                    : 'Your SSLCommerz payment has been verified and confirmed. Enter your checkout phone number below to view status and download your PDF invoice.'
+                  : paymentRedirectState === 'cancelled'
+                    ? lang === 'bn'
+                      ? 'অনলাইন পেমেন্ট বাতিল করা হয়েছে। অনুগ্রহ করে অর্ডার স্ট্যাটাস যাচাই করুন অথবা ক্যাশ অন ডেলিভারিতে পুনরায় অর্ডার করুন।'
+                      : 'The online payment session was cancelled. Check your order status below or place a new order.'
+                    : lang === 'bn'
+                      ? 'অনলাইন পেমেন্ট যাচাই সম্পন্ন হয়নি। নিচের অর্ডার নম্বর দিয়ে বর্তমান অবস্থা দেখুন।'
+                      : 'The online payment could not be completed or verified. Verify your order status below.'}
+              </div>
+            )}
+
             <form onSubmit={handleTrackOrder} className="grid grid-cols-1 sm:grid-cols-12 gap-3">
               <input
                 value={orderLookup}
@@ -568,8 +613,38 @@ export function StaticInfoPages({ section, cms, lang, customerUid }: StaticInfoP
                       {foundOrder.orderNumber}
                     </span>
                   </div>
-                  <div className="text-xs font-mono-num uppercase tracking-wider text-[#11110F] border border-[#11110F]/15 px-3 py-1.5 rounded-md bg-[#F3EEE3]">
-                    {foundOrder.status} · {foundOrder.paymentMethod}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="text-xs font-mono-num uppercase tracking-wider text-[#11110F] border border-[#11110F]/15 px-3 py-1.5 rounded-md bg-[#F3EEE3]">
+                      {foundOrder.status} · {foundOrder.paymentMethod}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={pdfDownloading}
+                      onClick={() => {
+                        setPdfDownloading(true);
+                        setLookupError('');
+                        void downloadOrderInvoicePdf({
+                          orderNumber: foundOrder.orderNumber,
+                          phone: phoneLookup.trim(),
+                        })
+                          .catch((err) =>
+                            setLookupError(
+                              err instanceof Error ? err.message : 'Unable to download PDF invoice.'
+                            )
+                          )
+                          .finally(() => setPdfDownloading(false));
+                      }}
+                      className="atelier-btn-secondary px-3 py-1.5 text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      <Download className="w-3.5 h-3.5 text-[#8F6E2C]" />
+                      <span>
+                        {pdfDownloading
+                          ? '...'
+                          : lang === 'bn'
+                            ? 'PDF ইনভয়েস'
+                            : 'PDF Invoice'}
+                      </span>
+                    </button>
                   </div>
                 </div>
 

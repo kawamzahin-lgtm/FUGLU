@@ -1,7 +1,13 @@
 import { useState, type FormEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { MessageCircle, Send, Sparkles, TicketCheck, X } from 'lucide-react';
-import type { CustomerPublic, Language, Product, SiteCMSConfig } from '../lib/commerce';
+import {
+  isValidPublicHttpUrl,
+  type CustomerPublic,
+  type Language,
+  type Product,
+  type SiteCMSConfig,
+} from '../lib/commerce';
 import type { AppAuthUser } from '../lib/supabaseClient';
 import { isLocalMockModeEnabled } from '../lib/supabaseService';
 import { t } from '../lib/i18n';
@@ -125,6 +131,9 @@ export function AIConciergeWidget({
 
   const hasWhatsapp = Boolean(cms.socialLinks.whatsappNumber.replace(/[^0-9]/g, ''));
   const hasMessenger = Boolean(cms.socialLinks.messengerUsername.trim());
+  const safeFacebookUrl = isValidPublicHttpUrl(cms.socialLinks.facebookUrl)
+    ? cms.socialLinks.facebookUrl.trim()
+    : '';
 
   return (
     <div className="no-print fixed bottom-4 right-4 z-40 flex flex-col items-end gap-2.5">
@@ -233,7 +242,7 @@ export function AIConciergeWidget({
                 />
               </div>
 
-              {(hasWhatsapp || hasMessenger || cms.socialLinks.facebookUrl) && (
+              {(hasWhatsapp || hasMessenger || safeFacebookUrl) && (
                 <div className="flex items-center justify-between pt-1.5 border-t border-[#F3EEE3]/10">
                   <span>{lang === 'bn' ? 'সরাসরি চ্যাট:' : 'Direct channels:'}</span>
                   <div className="flex items-center gap-3">
@@ -241,7 +250,7 @@ export function AIConciergeWidget({
                       <a
                         href={`https://wa.me/${cms.socialLinks.whatsappNumber.replace(/[^0-9]/g, '')}`}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="text-[#C8A45D] hover:underline"
                       >
                         {t(lang, 'chatWhatsApp')}
@@ -249,19 +258,19 @@ export function AIConciergeWidget({
                     )}
                     {hasMessenger && (
                       <a
-                        href={`https://m.me/${cms.socialLinks.messengerUsername}`}
+                        href={`https://m.me/${encodeURIComponent(cms.socialLinks.messengerUsername.trim())}`}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="text-[#C8A45D] hover:underline"
                       >
                         {t(lang, 'chatMessenger')}
                       </a>
                     )}
-                    {cms.socialLinks.facebookUrl && (
+                    {safeFacebookUrl && (
                       <a
-                        href={cms.socialLinks.facebookUrl}
+                        href={safeFacebookUrl}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="text-[#C8A45D] hover:underline"
                       >
                         Facebook

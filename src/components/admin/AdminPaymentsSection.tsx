@@ -1,6 +1,7 @@
-import type { FormEvent } from 'react';
-import { CreditCard, ShieldAlert, Wallet } from 'lucide-react';
+import { useEffect, useState, type FormEvent } from 'react';
+import { CreditCard, ShieldAlert, ShieldCheck, Wallet } from 'lucide-react';
 import type { Language, PaymentMethod, PaymentMethodSetting, SiteCMSConfig } from '../../lib/commerce';
+import { fetchGatewayHealthStatus } from '../../lib/supabaseService';
 
 interface AdminPaymentsSectionProps {
   lang: Language;
@@ -23,6 +24,24 @@ export function AdminPaymentsSection({
   setCms,
   onSaveCms,
 }: AdminPaymentsSectionProps) {
+  const [serverGateway, setServerGateway] = useState<{
+    configured: boolean;
+    sandbox: boolean;
+    baseUrl: string;
+  } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void fetchGatewayHealthStatus().then((h) => {
+      if (active && h?.sslcommerz) {
+        setServerGateway(h.sslcommerz);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   function updateMethod(key: PaymentMethod, patch: Partial<PaymentMethodSetting>) {
     const current = cms.paymentConfig.methods[key];
     const updatedMethod: PaymentMethodSetting = { ...current, ...patch };
@@ -73,6 +92,34 @@ export function AdminPaymentsSection({
               ? 'কোনো ভুয়া গেটওয়ে ক্রেডেনশিয়াল বা নম্বর এখানে আগে থেকে সেট করা হয়নি। বিকাশ, নগদ ও রকেট নম্বর এখান থেকে সেট করলে চেকআউটে ম্যানুয়াল TrxID ভেরিফিকেশন হিসেবে কাজ করবে। কার্ড বা মার্চেন্ট API পেমেন্টের জন্য প্রোডাকশন .env-এ আসল API কী প্রয়োজন।'
               : 'No placeholder merchant numbers or fake gateway credentials are pre-filled. Configuring bKash, Nagad, or Rocket account numbers enables transparent manual Transaction ID collection at checkout. Live Merchant API verification (SSLCommerz / bKash Merchant / Nagad API) requires real server environment credentials.'}
           </p>
+        </div>
+      </div>
+
+      <div className="atelier-panel p-5 sm:p-6 space-y-3 border-[#11110F]/15">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-semibold text-[#11110F]">
+            <ShieldCheck className="w-4 h-4 text-[#8F6E2C]" />
+            <span>SSLCommerz Server Runtime Status</span>
+          </div>
+          <span
+            className={`px-2.5 py-1 rounded text-[11px] font-mono-num font-semibold ${
+              serverGateway?.configured
+                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                : 'bg-amber-50 text-amber-900 border border-amber-200'
+            }`}
+          >
+            {serverGateway?.configured
+              ? serverGateway.sandbox
+                ? 'Configured (Sandbox)'
+                : 'Configured (Live)'
+              : 'Awaiting Server Env Vars: SSLCZ_STORE_ID, SSLCZ_STORE_PASSWD'}
+          </span>
+        </div>
+        <div className="text-xs text-[#5C574E] font-mono-num space-y-1">
+          <div>
+            Callbacks: /api/payments/sslcommerz/success · /api/payments/sslcommerz/fail ·
+            /api/payments/sslcommerz/cancel · /api/payments/sslcommerz/ipn
+          </div>
         </div>
       </div>
 

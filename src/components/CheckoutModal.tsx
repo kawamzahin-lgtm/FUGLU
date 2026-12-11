@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { CheckCircle2, Printer, Tag, X } from 'lucide-react';
+import { CheckCircle2, Download, Printer, Tag, X } from 'lucide-react';
 import {
   calculateCartTotals,
   formatBDT,
@@ -18,6 +18,8 @@ import {
 } from '../lib/commerce';
 import type { AppAuthUser } from '../lib/supabaseClient';
 import {
+  downloadOrderInvoicePdf,
+  fetchGatewayHealthStatus,
   isMockStoreActive,
   placeOrderInSupabase,
   validatePromoCodeForCheckout,
@@ -81,15 +83,36 @@ export function CheckoutModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [confirmedOrder, setConfirmedOrder] = useState<Order | null>(null);
+  const [pdfBusy, setPdfBusy] = useState(false);
+  const [gatewayHealth, setGatewayHealth] = useState<{ configured: boolean; sandbox: boolean } | null>(
+    null
+  );
   const [turnstileToken, setTurnstileToken] = useState<string | undefined>(undefined);
   const [turnstileResetSignal, setTurnstileResetSignal] = useState(0);
   const idempotencyKeyRef = useRef<string>(
     `idem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
   );
+  const cartSignature = items
+    .map((i) => `${i.productId}:${i.variantId}:${i.color || ''}:${i.quantity}`)
+    .join('|');
 
   useEffect(() => {
-    idempotencyKeyRef.current = `idem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-  }, [open, items, zone, paymentMethod, appliedPromo?.code]);
+    if (open) {
+      idempotencyKeyRef.current = `idem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      let active = true;
+      void fetchGatewayHealthStatus().then((h) => {
+        if (active && h?.sslcommerz) {
+          setGatewayHealth({
+            configured: Boolean(h.sslcommerz.configured),
+            sandbox: Boolean(h.sslcommerz.sandbox),
+          });
+        }
+      });
+      return () => {
+        active = false;
+      };
+    }
+  }, [open, cartSignature, zone, paymentMethod, appliedPromo?.code]);
 
   useEffect(() => {
     if (!open) {
@@ -97,6 +120,17 @@ export function CheckoutModal({
       setTurnstileResetSignal((n) => n + 1);
     }
   }, [open]);
+
+  useEffect(() => {
+    const clearPrintClass = () => {
+      document.body.classList.remove('printing-checkout-invoice');
+    };
+    window.addEventListener('afterprint', clearPrintClass);
+    return () => {
+      window.removeEventListener('afterprint', clearPrintClass);
+      clearPrintClass();
+    };
+  }, []);
 
   useEffect(() => {
     if (customer) {
@@ -141,8 +175,10 @@ export function CheckoutModal({
   }, [rawSubtotal, appliedPromo?.code, lang]);
 
   const methods = cms.paymentConfig.methods;
+  const cardGatewayReady =
+    methods?.card?.apiConnectionStatus === 'configured' || Boolean(gatewayHealth?.configured);
   const availableMethods: PaymentMethod[] = (['cod', 'bkash', 'nagad', 'rocket', 'card'] as PaymentMethod[]).filter(
-    (m) => methods?.[m]?.enabled
+    (m) => methods?.[m]?.enabled || (m === 'card' && cardGatewayReady)
   );
 
   const totals = calculateCartTotals(
@@ -188,6 +224,14 @@ export function CheckoutModal({
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError('');
+    if (paymentMethod === 'card' && !cardGatewayReady) {
+      setError(
+        lang === 'bn'
+          ? 'কার্ড পেমেন্ট গেটওয়ে এখনো কনফিগার করা হয়নি। অনুগ্রহ করে ক্যাশ অন ডেলিভারি বা মোবাইল ওয়ালেট নির্বাচন করুন।'
+          : 'Online card payment gateway is not configured yet. Please select Cash on Delivery or a Mobile Wallet.'
+      );
+      return;
+    }
     if (
       (paymentMethod === 'bkash' || paymentMethod === 'nagad' || paymentMethod === 'rocket') &&
       paymentRef.trim().length < 4
@@ -251,10 +295,17 @@ export function CheckoutModal({
         cms,
       });
 
+      if (order.gatewayUrl) {
+        onOrderSuccess(order);
+        window.location.assign(order.gatewayUrl);
+        return;
+      }
+
       void trackStoreEvent({
         eventName: 'Purchase',
         valueBDT: order.totalBDT,
         orderNumber: order.orderNumber,
+        eventIdOverride: `fc-purchase-${order.orderNumber}`,
         contentIds: order.items.map((i) => i.productId),
         contentName: order.items.map((i) => i.titleEn).join(', '),
         userEmail: email,
@@ -292,7 +343,7 @@ export function CheckoutModal({
               onClose();
             }
           }}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#11110F]/82 backdrop-blur-md p-2 sm:p-4 overflow-y-auto"
+          className="print-modal-wrapper fixed inset-0 z-50 flex items-center justify-center bg-[#11110F]/82 backdrop-blur-md p-2 sm:p-4 overflow-y-auto"
           role="dialog"
           aria-modal="true"
           aria-label={t(lang, 'checkoutTitle')}
@@ -302,7 +353,9 @@ export function CheckoutModal({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 10, scale: 0.985 }}
             transition={{ duration: 0.26, ease: ATELIER_EASE }}
-            className="relative w-full max-w-3xl atelier-glass-modal rounded-2xl p-5 sm:p-8 my-auto max-h-[94vh] overflow-y-auto"
+            className={`relative w-full max-w-3xl atelier-glass-modal rounded-2xl p-5 sm:p-8 my-auto max-h-[94vh] overflow-y-auto ${
+              confirmedOrder ? 'print-sheet-reset' : ''
+            }`}
           >
             <button
               type="button"
@@ -444,7 +497,38 @@ export function CheckoutModal({
                 <div className="no-print flex flex-wrap justify-end gap-3">
                   <button
                     type="button"
-                    onClick={() => window.print()}
+                    disabled={pdfBusy}
+                    onClick={() => {
+                      setPdfBusy(true);
+                      setError('');
+                      void downloadOrderInvoicePdf({
+                        orderNumber: confirmedOrder.orderNumber,
+                        phone: confirmedOrder.customerPhone,
+                        mockOrder: confirmedOrder,
+                      })
+                        .catch((err) => setError(parseErrorMessage(err)))
+                        .finally(() => setPdfBusy(false));
+                    }}
+                    className="atelier-btn-secondary-dark px-4 py-2.5 text-sm flex items-center gap-2 disabled:opacity-50"
+                  >
+                    <Download className="w-4 h-4 text-[#C8A45D]" />
+                    <span>
+                      {pdfBusy
+                        ? '...'
+                        : lang === 'bn'
+                          ? 'PDF ইনভয়েস'
+                          : 'Download PDF Invoice'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      document.body.classList.add('printing-checkout-invoice');
+                      window.print();
+                      window.setTimeout(() => {
+                        document.body.classList.remove('printing-checkout-invoice');
+                      }, 1500);
+                    }}
                     className="atelier-btn-secondary-dark px-4 py-2.5 text-sm flex items-center gap-2"
                   >
                     <Printer className="w-4 h-4 text-[#C8A45D]" />
@@ -635,6 +719,7 @@ export function CheckoutModal({
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                     {availableMethods.map((m) => {
                       const s = methods[m];
+                      const isUnconfiguredCard = m === 'card' && !cardGatewayReady;
                       return (
                         <button
                           key={m}
@@ -644,9 +729,19 @@ export function CheckoutModal({
                             paymentMethod === m
                               ? 'border-[#C8A45D] bg-[#C8A45D]/16 text-[#F3EEE3]'
                               : 'border-[#F3EEE3]/15 bg-[#11110F] text-[#9B9488] hover:text-[#F3EEE3]'
-                          }`}
+                          } ${isUnconfiguredCard ? 'opacity-75' : ''}`}
                         >
-                          {lang === 'bn' ? s.displayNameBn : s.displayNameEn}
+                          <div>{lang === 'bn' ? s.displayNameBn : s.displayNameEn}</div>
+                          {isUnconfiguredCard && (
+                            <div className="text-[10px] text-[#9B9488] mt-0.5">
+                              {lang === 'bn' ? 'শীঘ্রই আসছে' : 'Gateway Pending'}
+                            </div>
+                          )}
+                          {m === 'card' && cardGatewayReady && (
+                            <div className="text-[10px] text-[#C8A45D] mt-0.5">
+                              SSLCommerz ({gatewayHealth?.sandbox ? 'Sandbox' : 'Live'})
+                            </div>
+                          )}
                         </button>
                       );
                     })}
@@ -659,17 +754,34 @@ export function CheckoutModal({
                           {lang === 'bn' ? activeSetting.instructionsBn : activeSetting.instructionsEn}
                         </span>
                         <span className="font-mono-num text-[#C8A45D]">
-                          {activeSetting.apiConnectionStatus === 'manual_only'
-                            ? lang === 'bn'
-                              ? 'ম্যানুয়াল ভেরিফিকেশন'
-                              : 'Manual Verification'
-                            : activeSetting.apiConnectionStatus === 'not_configured'
+                          {paymentMethod === 'card' && cardGatewayReady
+                            ? `SSLCOMMERZ ${gatewayHealth?.sandbox ? 'SANDBOX' : 'LIVE'}`
+                            : activeSetting.apiConnectionStatus === 'manual_only'
                               ? lang === 'bn'
-                                ? 'API সংযুক্ত নয়'
-                                : 'API Not Configured'
-                              : activeSetting.environmentMode.toUpperCase()}
+                                ? 'ম্যানুয়াল ভেরিফিকেশন'
+                                : 'Manual Verification'
+                              : activeSetting.apiConnectionStatus === 'not_configured'
+                                ? lang === 'bn'
+                                  ? 'API সংযুক্ত নয়'
+                                  : 'API Not Configured'
+                                : activeSetting.environmentMode.toUpperCase()}
                         </span>
                       </div>
+
+                      {paymentMethod === 'card' && !cardGatewayReady && (
+                        <p className="text-amber-200 bg-amber-950/50 border border-amber-400/30 rounded-lg p-2.5">
+                          {lang === 'bn'
+                            ? 'কার্ড পেমেন্ট গেটওয়ে এখনো লাইভ নয়। অর্ডার সম্পন্ন করতে ক্যাশ অন ডেলিভারি বা বিকাশ/নগদ/রকেট নির্বাচন করুন।'
+                            : 'Online card gateway is not connected yet. Please choose Cash on Delivery or bKash/Nagad/Rocket to place your order.'}
+                        </p>
+                      )}
+                      {paymentMethod === 'card' && cardGatewayReady && (
+                        <p className="text-emerald-200 bg-emerald-950/40 border border-emerald-400/30 rounded-lg p-2.5">
+                          {lang === 'bn'
+                            ? 'অর্ডার কনফার্ম করলে নিরাপদ SSLCommerz পেমেন্ট গেটওয়েতে নিয়ে যাওয়া হবে।'
+                            : 'Confirming your order redirects securely to SSLCommerz to complete card, Visa/Mastercard, or mobile wallet payment.'}
+                        </p>
+                      )}
 
                       {(paymentMethod === 'bkash' ||
                         paymentMethod === 'nagad' ||

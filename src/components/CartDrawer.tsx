@@ -158,6 +158,10 @@ export function CartDrawer({
                       <img
                         src={item.imageUrl}
                         alt={lang === 'bn' ? item.titleBn : item.titleEn}
+                        width={80}
+                        height={96}
+                        loading="lazy"
+                        decoding="async"
                         referrerPolicy="no-referrer"
                         className="w-20 h-24 rounded-lg object-cover bg-[#11110F] border border-[#F3EEE3]/12 shrink-0"
                       />

@@ -1,7 +1,10 @@
+import type { Order } from '../src/lib/commerce';
 import {
   fetchWithIdempotentRetry,
+  hasSupabaseServiceRole,
   logWorkerEvent,
   supabaseRestGetOne,
+  supabaseRestUpdate,
   type WorkerEnv,
 } from './supabaseAuth';
 
@@ -11,8 +14,16 @@ const ALLOWED_EVENTS = new Set([
   'AddToCart',
   'InitiateCheckout',
   'Purchase',
+  'Search',
   'Lead',
 ]);
+
+// Bounded in-memory deduplication guard alongside database capi_purchase_sent_at column
+const sentPurchaseOrderCache = new Set<string>();
+
+export function resetMetaCapiPurchaseDedupeForTest(): void {
+  sentPurchaseOrderCache.clear();
+}
 
 async function sha256Hex(input: string): Promise<string> {
   const bytes = new TextEncoder().encode(input.trim().toLowerCase());
@@ -20,6 +31,134 @@ async function sha256Hex(input: string): Promise<string> {
   return Array.from(new Uint8Array(hashBuffer))
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
+}
+
+function sanitizeEventSourceUrl(raw?: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString().slice(0, 500);
+    }
+  } catch {
+    // ignore malformed source url
+  }
+  return '';
+}
+
+async function resolvePixelId(env: WorkerEnv): Promise<string> {
+  let pixelId = (env.META_PIXEL_ID || '').trim();
+  if (!pixelId && env.SUPABASE_URL && (env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_ANON_KEY)) {
+    const pubRow = await supabaseRestGetOne('site_settings', 'key=eq.public', env);
+    const pubValue = (pubRow?.value as Record<string, unknown> | undefined) || {};
+    const tracking = (pubValue.tracking as Record<string, unknown> | undefined) || {};
+    if (typeof tracking.metaPixelId === 'string') {
+      pixelId = tracking.metaPixelId.trim();
+    }
+  }
+  return pixelId;
+}
+
+export async function dispatchAuthoritativePurchaseCapi(params: {
+  order: Pick<
+    Order,
+    'orderNumber' | 'totalBDT' | 'customerEmail' | 'customerPhone' | 'customerUid' | 'items'
+  >;
+  eventSourceUrl?: string;
+  clientIp?: string;
+  userAgent?: string;
+  env: WorkerEnv;
+}): Promise<{ ok: boolean; mode: string; eventId: string; deduplicated?: boolean }> {
+  const orderNum = params.order.orderNumber.trim().toUpperCase();
+  const eventId = `fc-purchase-${orderNum}`;
+
+  if (sentPurchaseOrderCache.has(orderNum)) {
+    return { ok: true, mode: 'deduplicated', eventId, deduplicated: true };
+  }
+
+  if (hasSupabaseServiceRole(params.env)) {
+    const dbRow = await supabaseRestGetOne(
+      'orders',
+      `order_number=eq.${encodeURIComponent(orderNum)}&select=order_number,total_bdt,capi_purchase_sent_at`,
+      params.env
+    );
+    if (dbRow?.capi_purchase_sent_at) {
+      sentPurchaseOrderCache.add(orderNum);
+      return { ok: true, mode: 'deduplicated', eventId, deduplicated: true };
+    }
+  }
+
+  const pixelId = await resolvePixelId(params.env);
+  const accessToken = (params.env.META_CAPI_ACCESS_TOKEN || '').trim();
+  if (!pixelId || !accessToken) {
+    return { ok: true, mode: 'queued_without_token', eventId };
+  }
+
+  const hashedUserData: Record<string, unknown> = {
+    client_user_agent: params.userAgent || '',
+  };
+  if (params.clientIp) hashedUserData.client_ip_address = params.clientIp;
+  if (params.order.customerEmail) hashedUserData.em = [await sha256Hex(params.order.customerEmail)];
+  if (params.order.customerPhone) {
+    const normalizedPhone = params.order.customerPhone.replace(/\D/g, '');
+    if (normalizedPhone) hashedUserData.ph = [await sha256Hex(normalizedPhone)];
+  }
+  if (params.order.customerUid) {
+    hashedUserData.external_id = [await sha256Hex(params.order.customerUid)];
+  }
+
+  const capiPayload = {
+    data: [
+      {
+        event_name: 'Purchase',
+        event_time: Math.floor(Date.now() / 1000),
+        event_id: eventId,
+        action_source: 'website',
+        event_source_url: sanitizeEventSourceUrl(params.eventSourceUrl),
+        user_data: hashedUserData,
+        custom_data: {
+          currency: 'BDT',
+          value: Math.round(Number(params.order.totalBDT || 0) * 100) / 100,
+          order_id: orderNum,
+          content_ids: (params.order.items || []).map((i) => i.productId).slice(0, 50),
+          content_type: 'product',
+        },
+      },
+    ],
+    ...(params.env.META_TEST_EVENT_CODE ? { test_event_code: params.env.META_TEST_EVENT_CODE } : {}),
+  };
+
+  const graphRes = await fetchWithIdempotentRetry(
+    `https://graph.facebook.com/v21.0/${encodeURIComponent(pixelId)}/events?access_token=${encodeURIComponent(accessToken)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(capiPayload),
+    },
+    6000,
+    1
+  );
+
+  if (graphRes.ok) {
+    sentPurchaseOrderCache.add(orderNum);
+    if (sentPurchaseOrderCache.size > 2000) sentPurchaseOrderCache.clear();
+    if (hasSupabaseServiceRole(params.env)) {
+      await supabaseRestUpdate({
+        table: 'orders',
+        filterQuery: `order_number=eq.${encodeURIComponent(orderNum)}`,
+        patch: { capi_purchase_sent_at: new Date().toISOString() },
+        env: params.env,
+      }).catch(() => undefined);
+    }
+    return { ok: true, mode: 'dispatched', eventId };
+  }
+
+  logWorkerEvent('warn', 'meta_capi_purchase_http_error', {
+    status: graphRes.status,
+    orderNumber: orderNum,
+  });
+  return { ok: false, mode: 'error', eventId };
 }
 
 export async function handleMetaCapi(request: Request, env: WorkerEnv): Promise<Response> {
@@ -42,24 +181,132 @@ export async function handleMetaCapi(request: Request, env: WorkerEnv): Promise<
     return Response.json({ error: 'Invalid tracking eventName.' }, { status: 400 });
   }
 
-  let pixelId = (env.META_PIXEL_ID || '').trim();
-  if (!pixelId) {
-    const pubRow = await supabaseRestGetOne('site_settings', 'key=eq.public', env);
-    const pubValue = (pubRow?.value as Record<string, unknown> | undefined) || {};
-    const tracking = (pubValue.tracking as Record<string, unknown> | undefined) || {};
-    if (typeof tracking.metaPixelId === 'string') {
-      pixelId = tracking.metaPixelId.trim();
+  const cfIp = request.headers.get('CF-Connecting-IP') || request.headers.get('X-Forwarded-For');
+  const clientIp = cfIp ? cfIp.split(',')[0].trim() : '';
+
+  // Server-authoritative Purchase verification & idempotent deduplication
+  if (body.eventName === 'Purchase') {
+    const orderNumber = (body.orderNumber || '').trim().toUpperCase();
+    if (!/^FC-[0-9]{4}-[0-9]{4,8}$/.test(orderNumber)) {
+      return Response.json(
+        { error: 'Valid orderNumber is required for server-side Purchase conversion verification.' },
+        { status: 400 }
+      );
     }
+
+    if (sentPurchaseOrderCache.has(orderNumber)) {
+      return Response.json({
+        ok: true,
+        mode: 'deduplicated',
+        deduplicated: true,
+        eventName: 'Purchase',
+        eventId: `fc-purchase-${orderNumber}`,
+      });
+    }
+
+    let verifiedTotalBDT =
+      typeof body.valueBDT === 'number' && Number.isFinite(body.valueBDT) && body.valueBDT >= 0
+        ? Math.round(body.valueBDT * 100) / 100
+        : 0;
+    let verifiedContentIds = Array.isArray(body.contentIds)
+      ? body.contentIds.map((id) => String(id).slice(0, 80)).slice(0, 50)
+      : [];
+    let verifiedEmail = body.userData?.email;
+    let verifiedPhone = body.userData?.phone;
+    let verifiedUid = body.userData?.externalId;
+
+    if (hasSupabaseServiceRole(env)) {
+      const dbOrder = await supabaseRestGetOne(
+        'orders',
+        `order_number=eq.${encodeURIComponent(orderNumber)}&select=order_number,total_bdt,items,customer_email,customer_phone,customer_uid,capi_purchase_sent_at`,
+        env
+      );
+      if (!dbOrder) {
+        logWorkerEvent('warn', 'meta_capi_unverified_order_rejected', { orderNumber });
+        return Response.json(
+          { error: 'Purchase conversion blocked: orderNumber was not found in database.' },
+          { status: 404 }
+        );
+      }
+      if (dbOrder.capi_purchase_sent_at) {
+        sentPurchaseOrderCache.add(orderNumber);
+        return Response.json({
+          ok: true,
+          mode: 'deduplicated',
+          deduplicated: true,
+          eventName: 'Purchase',
+          eventId: `fc-purchase-${orderNumber}`,
+        });
+      }
+      // Override any client-submitted revenue with authoritative DB total_bdt
+      verifiedTotalBDT = Math.round(Number(dbOrder.total_bdt || 0) * 100) / 100;
+      if (Array.isArray(dbOrder.items)) {
+        verifiedContentIds = (dbOrder.items as Array<{ productId?: string }>)
+          .map((it) => String(it.productId || '').slice(0, 80))
+          .filter(Boolean)
+          .slice(0, 50);
+      }
+      if (typeof dbOrder.customer_email === 'string' && dbOrder.customer_email) {
+        verifiedEmail = dbOrder.customer_email;
+      }
+      if (typeof dbOrder.customer_phone === 'string' && dbOrder.customer_phone) {
+        verifiedPhone = dbOrder.customer_phone;
+      }
+      if (typeof dbOrder.customer_uid === 'string' && dbOrder.customer_uid) {
+        verifiedUid = dbOrder.customer_uid;
+      }
+    }
+
+    const result = await dispatchAuthoritativePurchaseCapi({
+      order: {
+        orderNumber,
+        totalBDT: verifiedTotalBDT,
+        customerEmail: verifiedEmail,
+        customerPhone: verifiedPhone || '',
+        customerUid: verifiedUid,
+        items: verifiedContentIds.map((pid) => ({
+          productId: pid,
+          variantId: '',
+          titleBn: '',
+          titleEn: '',
+          variantLabel: '',
+          sku: '',
+          unitPriceBDT: 0,
+          quantity: 1,
+        })),
+      },
+      eventSourceUrl: body.eventSourceUrl,
+      clientIp,
+      userAgent: request.headers.get('User-Agent') || '',
+      env,
+    });
+
+    return Response.json(
+      {
+        ok: result.ok,
+        mode: result.mode,
+        deduplicated: Boolean(result.deduplicated),
+        eventName: 'Purchase',
+        eventId: result.eventId,
+      },
+      { status: result.ok ? 200 : 502 }
+    );
   }
 
+  const pixelId = await resolvePixelId(env);
   const accessToken = (env.META_CAPI_ACCESS_TOKEN || '').trim();
-  const eventId = body.eventId || `fc-${Date.now()}`;
+  const rawEventId = (body.eventId || '').trim();
+  const eventId = /^[a-zA-Z0-9_-]{6,80}$/.test(rawEventId) ? rawEventId : `fc-${Date.now()}`;
+  const safeSourceUrl = sanitizeEventSourceUrl(body.eventSourceUrl);
+  const safeValue =
+    typeof body.valueBDT === 'number' && Number.isFinite(body.valueBDT) && body.valueBDT >= 0
+      ? Math.round(body.valueBDT * 100) / 100
+      : 0;
 
   const hashedUserData: Record<string, unknown> = {
     client_user_agent: request.headers.get('User-Agent') || '',
   };
-  const cfIp = request.headers.get('CF-Connecting-IP') || request.headers.get('X-Forwarded-For');
-  if (cfIp) hashedUserData.client_ip_address = cfIp.split(',')[0].trim();
+  if (clientIp) hashedUserData.client_ip_address = clientIp;
   if (body.userData?.email) hashedUserData.em = [await sha256Hex(body.userData.email)];
   if (body.userData?.phone) {
     const normalizedPhone = body.userData.phone.replace(/\D/g, '');
@@ -76,13 +323,15 @@ export async function handleMetaCapi(request: Request, env: WorkerEnv): Promise<
         event_time: Math.floor(Date.now() / 1000),
         event_id: eventId,
         action_source: 'website',
-        event_source_url: body.eventSourceUrl || '',
+        event_source_url: safeSourceUrl,
         user_data: hashedUserData,
         custom_data: {
-          currency: body.currency || 'BDT',
-          value: typeof body.valueBDT === 'number' ? body.valueBDT : 0,
-          order_id: body.orderNumber,
-          content_ids: Array.isArray(body.contentIds) ? body.contentIds : [],
+          currency: 'BDT',
+          value: safeValue,
+          order_id: body.orderNumber ? String(body.orderNumber).slice(0, 60) : undefined,
+          content_ids: Array.isArray(body.contentIds)
+            ? body.contentIds.map((id) => String(id).slice(0, 80)).slice(0, 50)
+            : [],
           content_type: 'product',
         },
       },
