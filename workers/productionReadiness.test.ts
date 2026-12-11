@@ -337,9 +337,77 @@ test('Meta CAPI overrides client Purchase totalBDT with DB total and deduplicate
           {
             order_number: 'FC-2026-55555',
             total_bdt: 6200,
+            status: 'confirmed',
+            payment_method: 'card',
+            payment_verification_status: 'verified',
             items: [{ productId: 'prod-1' }],
             customer_email: 'buyer@example.com',
             customer_phone: '01700001122',
+            capi_purchase_sent_at: null,
+          },
+        ]);
+      }
+      if (u.search.includes('FC-2026-WAIT')) {
+        return Response.json([
+          {
+            order_number: 'FC-2026-WAIT',
+            total_bdt: 4920,
+            status: 'pending',
+            payment_method: 'card',
+            payment_verification_status: 'awaiting_gateway',
+            items: [{ productId: 'prod-1' }],
+            capi_purchase_sent_at: null,
+          },
+        ]);
+      }
+      if (u.search.includes('FC-2026-FAIL')) {
+        return Response.json([
+          {
+            order_number: 'FC-2026-FAIL',
+            total_bdt: 4920,
+            status: 'pending',
+            payment_method: 'card',
+            payment_verification_status: 'failed',
+            items: [{ productId: 'prod-1' }],
+            capi_purchase_sent_at: null,
+          },
+        ]);
+      }
+      if (u.search.includes('FC-2026-CANC')) {
+        return Response.json([
+          {
+            order_number: 'FC-2026-CANC',
+            total_bdt: 4920,
+            status: 'cancelled',
+            payment_method: 'card',
+            payment_verification_status: 'verified',
+            items: [{ productId: 'prod-1' }],
+            capi_purchase_sent_at: null,
+          },
+        ]);
+      }
+      if (u.search.includes('FC-2026-MAN')) {
+        return Response.json([
+          {
+            order_number: 'FC-2026-MAN',
+            total_bdt: 4920,
+            status: 'pending',
+            payment_method: 'bkash',
+            payment_verification_status: 'manual_unverified',
+            items: [{ productId: 'prod-1' }],
+            capi_purchase_sent_at: null,
+          },
+        ]);
+      }
+      if (u.search.includes('FC-2026-99002')) {
+        return Response.json([
+          {
+            order_number: 'FC-2026-99002',
+            total_bdt: 3850,
+            status: 'pending',
+            payment_method: 'cod',
+            payment_verification_status: 'pending_cod',
+            items: [{ productId: 'prod-1' }],
             capi_purchase_sent_at: null,
           },
         ]);
@@ -392,9 +460,6 @@ test('Meta CAPI overrides client Purchase totalBDT with DB total and deduplicate
       }),
       env
     );
-    if (firstRes.status !== 200) {
-      console.log('CAPI ERROR BODY:', await firstRes.text());
-    }
     assert.equal(firstRes.status, 200);
     assert.equal(capiCalls, 1);
     const dataArr = (sentMetaBody as { data?: Array<{ event_id: string; custom_data: { value: number } }> } | null)?.data;
@@ -418,6 +483,73 @@ test('Meta CAPI overrides client Purchase totalBDT with DB total and deduplicate
     const dupJson = (await dupRes.json()) as { deduplicated?: boolean };
     assert.equal(dupJson.deduplicated, true);
     assert.equal(capiCalls, 1);
+
+    // Unpaid / awaiting gateway order -> blocked (400)
+    const waitRes = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/api/tracking/meta-capi', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ eventName: 'Purchase', orderNumber: 'FC-2026-WAIT' }),
+      }),
+      env
+    );
+    assert.equal(waitRes.status, 400);
+
+    // Failed payment -> blocked (400)
+    const failRes = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/api/tracking/meta-capi', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ eventName: 'Purchase', orderNumber: 'FC-2026-FAIL' }),
+      }),
+      env
+    );
+    assert.equal(failRes.status, 400);
+
+    // Cancelled order -> blocked (400)
+    const cancRes = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/api/tracking/meta-capi', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ eventName: 'Purchase', orderNumber: 'FC-2026-CANC' }),
+      }),
+      env
+    );
+    assert.equal(cancRes.status, 400);
+
+    // Manual unverified -> blocked (400)
+    const manRes = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/api/tracking/meta-capi', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ eventName: 'Purchase', orderNumber: 'FC-2026-MAN' }),
+      }),
+      env
+    );
+    assert.equal(manRes.status, 400);
+
+    // Valid COD order -> allowed (200)
+    const codRes = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/api/tracking/meta-capi', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ eventName: 'Purchase', orderNumber: 'FC-2026-99002' }),
+      }),
+      env
+    );
+    assert.equal(codRes.status, 200);
+
+    // Missing database configuration -> fail closed (503)
+    const noDbEnv = makeEnv({ SUPABASE_SERVICE_ROLE_KEY: '' });
+    const noDbRes = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/api/tracking/meta-capi', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ eventName: 'Purchase', orderNumber: 'FC-2026-99003' }),
+      }),
+      noDbEnv
+    );
+    assert.equal(noDbRes.status, 503);
   } finally {
     globalThis.fetch = originalFetch;
   }

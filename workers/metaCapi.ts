@@ -77,17 +77,73 @@ export async function dispatchAuthoritativePurchaseCapi(params: {
     return { ok: true, mode: 'deduplicated', eventId, deduplicated: true };
   }
 
-  if (hasSupabaseServiceRole(params.env)) {
-    const dbRow = await supabaseRestGetOne(
-      'orders',
-      `order_number=eq.${encodeURIComponent(orderNum)}&select=order_number,total_bdt,capi_purchase_sent_at`,
-      params.env
-    );
-    if (dbRow?.capi_purchase_sent_at) {
-      sentPurchaseOrderCache.add(orderNum);
-      return { ok: true, mode: 'deduplicated', eventId, deduplicated: true };
+  // Missing database configuration -> fail closed for Purchase verification; never trust client-supplied data as proof.
+  if (!hasSupabaseServiceRole(params.env)) {
+    logWorkerEvent('warn', 'meta_capi_purchase_blocked_missing_db_config', { orderNumber: orderNum });
+    return { ok: false, mode: 'db_not_configured', eventId };
+  }
+
+  const dbRow = await supabaseRestGetOne(
+    'orders',
+    `order_number=eq.${encodeURIComponent(orderNum)}&select=order_number,total_bdt,status,payment_method,payment_verification_status,items,customer_email,customer_phone,customer_uid,capi_purchase_sent_at`,
+    params.env
+  );
+
+  if (!dbRow) {
+    logWorkerEvent('warn', 'meta_capi_purchase_blocked_order_not_found', { orderNumber: orderNum });
+    return { ok: false, mode: 'order_not_found', eventId };
+  }
+
+  if (dbRow.capi_purchase_sent_at) {
+    sentPurchaseOrderCache.add(orderNum);
+    return { ok: true, mode: 'deduplicated', eventId, deduplicated: true };
+  }
+
+  // Explicit Purchase eligibility policy enforcement
+  const status = String(dbRow.status || '').trim().toLowerCase();
+  const payMethod = String(dbRow.payment_method || '').trim().toLowerCase();
+  const verifStatus = String(dbRow.payment_verification_status || '').trim().toLowerCase();
+
+  if (status === 'cancelled') {
+    logWorkerEvent('warn', 'meta_capi_purchase_blocked_cancelled_order', { orderNumber: orderNum });
+    return { ok: false, mode: 'order_cancelled', eventId };
+  }
+
+  if (verifStatus === 'failed' || verifStatus === 'refunded' || verifStatus === 'manual_unverified' || verifStatus === 'awaiting_gateway') {
+    logWorkerEvent('warn', 'meta_capi_purchase_blocked_ineligible_payment_status', { orderNumber: orderNum, verifStatus });
+    return { ok: false, mode: 'payment_ineligible', eventId };
+  }
+
+  const isOnlinePrepaid = payMethod === 'card' || payMethod === 'bkash' || payMethod === 'nagad' || payMethod === 'rocket';
+  if (isOnlinePrepaid && verifStatus !== 'verified') {
+    logWorkerEvent('warn', 'meta_capi_purchase_blocked_unverified_prepaid', { orderNumber: orderNum, payMethod, verifStatus });
+    return { ok: false, mode: 'prepaid_not_verified', eventId };
+  }
+
+  if (payMethod === 'cod') {
+    if (verifStatus !== 'pending_cod' && verifStatus !== 'verified') {
+      logWorkerEvent('warn', 'meta_capi_purchase_blocked_invalid_cod_status', { orderNumber: orderNum, verifStatus });
+      return { ok: false, mode: 'invalid_cod_status', eventId };
     }
   }
+
+  const authoritativeTotalBDT = Math.round(Number(dbRow.total_bdt || 0) * 100) / 100;
+  const authoritativeItems = Array.isArray(dbRow.items)
+    ? (dbRow.items as Array<{ productId?: string }>).map((it) => ({
+        productId: String(it.productId || ''),
+        variantId: '',
+        titleBn: '',
+        titleEn: '',
+        variantLabel: '',
+        sku: '',
+        unitPriceBDT: 0,
+        quantity: 1,
+      })).filter((i) => i.productId)
+    : [];
+
+  const verifiedEmail = typeof dbRow.customer_email === 'string' ? dbRow.customer_email : params.order.customerEmail;
+  const verifiedPhone = typeof dbRow.customer_phone === 'string' ? dbRow.customer_phone : params.order.customerPhone;
+  const verifiedUid = typeof dbRow.customer_uid === 'string' ? dbRow.customer_uid : params.order.customerUid;
 
   const pixelId = await resolvePixelId(params.env);
   const accessToken = (params.env.META_CAPI_ACCESS_TOKEN || '').trim();
@@ -99,13 +155,13 @@ export async function dispatchAuthoritativePurchaseCapi(params: {
     client_user_agent: params.userAgent || '',
   };
   if (params.clientIp) hashedUserData.client_ip_address = params.clientIp;
-  if (params.order.customerEmail) hashedUserData.em = [await sha256Hex(params.order.customerEmail)];
-  if (params.order.customerPhone) {
-    const normalizedPhone = params.order.customerPhone.replace(/\D/g, '');
+  if (verifiedEmail) hashedUserData.em = [await sha256Hex(verifiedEmail)];
+  if (verifiedPhone) {
+    const normalizedPhone = verifiedPhone.replace(/\D/g, '');
     if (normalizedPhone) hashedUserData.ph = [await sha256Hex(normalizedPhone)];
   }
-  if (params.order.customerUid) {
-    hashedUserData.external_id = [await sha256Hex(params.order.customerUid)];
+  if (verifiedUid) {
+    hashedUserData.external_id = [await sha256Hex(verifiedUid)];
   }
 
   const capiPayload = {
@@ -119,9 +175,9 @@ export async function dispatchAuthoritativePurchaseCapi(params: {
         user_data: hashedUserData,
         custom_data: {
           currency: 'BDT',
-          value: Math.round(Number(params.order.totalBDT || 0) * 100) / 100,
+          value: authoritativeTotalBDT,
           order_id: orderNum,
-          content_ids: (params.order.items || []).map((i) => i.productId).slice(0, 50),
+          content_ids: authoritativeItems.map((i) => i.productId).slice(0, 50),
           content_type: 'product',
         },
       },
@@ -191,6 +247,14 @@ export async function handleMetaCapi(request: Request, env: WorkerEnv): Promise<
       return Response.json(
         { error: 'Valid orderNumber is required for server-side Purchase conversion verification.' },
         { status: 400 }
+      );
+    }
+
+    if (!hasSupabaseServiceRole(env)) {
+      logWorkerEvent('error', 'meta_capi_purchase_failed_missing_db_config');
+      return Response.json(
+        { error: 'Server-side Purchase verification requires database service configuration (fail closed).' },
+        { status: 503 }
       );
     }
 
