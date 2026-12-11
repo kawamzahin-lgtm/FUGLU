@@ -42,7 +42,7 @@ STEP 3: CONNECT PIXEL & CAPI TO FUGLU COLLECTION
    (You may also set `VITE_META_PIXEL_ID` and `VITE_GTM_CONTAINER_ID` in Cloudflare Pages env vars.)
 
 2. Server-Side Worker Secrets:
-   - Set these secrets on your Cloudflare Worker (`fuglu-collection-worker`):
+   - Set these secrets on your Cloudflare Worker (`fuglu`):
      wrangler secret put META_PIXEL_ID
      wrangler secret put META_CAPI_ACCESS_TOKEN
 

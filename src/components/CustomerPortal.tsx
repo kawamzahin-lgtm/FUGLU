@@ -9,9 +9,11 @@ import {
   type Product,
 } from '../lib/commerce';
 import {
+  sendSupabasePasswordReset,
   signInWithSupabaseEmailPassword,
   signInWithSupabaseGoogle,
   signUpWithSupabaseEmailPassword,
+  updateSupabasePassword,
   type AppAuthUser,
 } from '../lib/supabaseClient';
 import {
@@ -36,6 +38,8 @@ interface CustomerPortalProps {
   onToggleWishlist?: (productId: string) => void;
   onProfileUpdated: (customer: CustomerPublic) => void;
   onLogout: () => Promise<void> | void;
+  passwordRecoveryPending?: boolean;
+  onPasswordRecoveryComplete?: () => void;
 }
 
 export function CustomerPortal({
@@ -48,15 +52,19 @@ export function CustomerPortal({
   onToggleWishlist,
   onProfileUpdated,
   onLogout,
+  passwordRecoveryPending = false,
+  onPasswordRecoveryComplete,
 }: CustomerPortalProps) {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(false);
 
-  const [emailMode, setEmailMode] = useState<'none' | 'login' | 'signup'>('none');
+  const [emailMode, setEmailMode] = useState<'none' | 'login' | 'signup' | 'forgot'>('none');
   const [authEmail, setAuthEmail] = useState('');
   const [authPassword, setAuthPassword] = useState('');
   const [authFullName, setAuthFullName] = useState('');
+  const [recoveryPassword, setRecoveryPassword] = useState('');
+  const [recoveryNotice, setRecoveryNotice] = useState('');
 
   const [editName, setEditName] = useState(customer?.name || '');
   const [editPhone, setEditPhone] = useState(customer?.phone || '');
@@ -95,7 +103,15 @@ export function CustomerPortal({
     setNotice('');
     setLoading(true);
     try {
-      if (emailMode === 'signup') {
+      if (emailMode === 'forgot') {
+        await sendSupabasePasswordReset(authEmail, '/account');
+        setNotice(
+          lang === 'bn'
+            ? 'পাসওয়ার্ড রিসেট লিংক আপনার ইমেইলে পাঠানো হয়েছে। ইনবক্স চেক করুন।'
+            : 'Password reset link sent to your email. Please check your inbox.'
+        );
+        setEmailMode('login');
+      } else if (emailMode === 'signup') {
         const res = await signUpWithSupabaseEmailPassword(authEmail, authPassword, authFullName);
         if (res.needsEmailConfirmation) {
           setNotice(
@@ -110,6 +126,24 @@ export function CustomerPortal({
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Authentication failed.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleCompletePasswordRecovery(e: FormEvent) {
+    e.preventDefault();
+    setRecoveryNotice('');
+    setLoading(true);
+    try {
+      await updateSupabasePassword(recoveryPassword);
+      setRecoveryPassword('');
+      setRecoveryNotice(
+        lang === 'bn' ? 'আপনার নতুন পাসওয়ার্ড সেট হয়েছে।' : 'Your new password has been saved.'
+      );
+      onPasswordRecoveryComplete?.();
+    } catch (err) {
+      setRecoveryNotice(err instanceof Error ? err.message : 'Could not update password.');
     } finally {
       setLoading(false);
     }
@@ -182,6 +216,44 @@ export function CustomerPortal({
             </button>
           </div>
         </SectionReveal>
+
+        {(passwordRecoveryPending || recoveryNotice) && (
+          <SectionReveal delay={0.02}>
+            <form
+              onSubmit={handleCompletePasswordRecovery}
+              className="atelier-panel p-6 space-y-4 border border-[#C8A45D]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-display text-lg font-semibold text-[#11110F]">
+                  {lang === 'bn' ? 'নতুন পাসওয়ার্ড সেট করুন' : 'Reset Your Password'}
+                </h2>
+                {recoveryNotice && (
+                  <span className="text-xs text-[#8F6E2C] font-medium">{recoveryNotice}</span>
+                )}
+              </div>
+              {passwordRecoveryPending && (
+                <div className="flex flex-wrap gap-3">
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    placeholder={lang === 'bn' ? 'নতুন পাসওয়ার্ড (সর্বনিম্ন ৬ অক্ষর)' : 'New password (min 6 chars)'}
+                    value={recoveryPassword}
+                    onChange={(e) => setRecoveryPassword(e.target.value)}
+                    className="atelier-input flex-1 min-w-[220px]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="atelier-btn-primary px-5 py-2.5 text-xs disabled:opacity-50"
+                  >
+                    {lang === 'bn' ? 'পাসওয়ার্ড আপডেট করুন' : 'Update Password'}
+                  </button>
+                </div>
+              )}
+            </form>
+          </SectionReveal>
+        )}
 
         {/* Profile Management */}
         <SectionReveal delay={0.04}>
@@ -491,7 +563,13 @@ export function CustomerPortal({
               className="p-4 rounded-xl bg-[#F3EEE3] border border-[#11110F]/12 space-y-3 text-xs"
             >
               <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-[#8F6E2C] font-semibold">
-                <span>{emailMode === 'signup' ? 'Create Account' : 'Email Sign-In'}</span>
+                <span>
+                  {emailMode === 'forgot'
+                    ? 'Reset Password'
+                    : emailMode === 'signup'
+                      ? 'Create Account'
+                      : 'Email Sign-In'}
+                </span>
                 <button
                   type="button"
                   onClick={() => setEmailMode(emailMode === 'signup' ? 'login' : 'signup')}
@@ -517,21 +595,42 @@ export function CustomerPortal({
                 onChange={(e) => setAuthEmail(e.target.value)}
                 className="atelier-input py-2"
               />
-              <input
-                type="password"
-                required
-                minLength={6}
-                placeholder="Password"
-                value={authPassword}
-                onChange={(e) => setAuthPassword(e.target.value)}
-                className="atelier-input py-2"
-              />
+              {emailMode !== 'forgot' && (
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  placeholder="Password"
+                  value={authPassword}
+                  onChange={(e) => setAuthPassword(e.target.value)}
+                  className="atelier-input py-2"
+                />
+              )}
+              <div className="flex items-center justify-between gap-2">
+                {emailMode === 'login' ? (
+                  <button
+                    type="button"
+                    onClick={() => setEmailMode('forgot')}
+                    className="text-[11px] text-[#5C574E] hover:text-[#11110F] underline"
+                  >
+                    {lang === 'bn' ? 'পাসওয়ার্ড ভুলে গেছেন?' : 'Forgot password?'}
+                  </button>
+                ) : (
+                  <span />
+                )}
+              </div>
               <button
                 type="submit"
                 disabled={loading}
                 className="atelier-btn-secondary w-full py-2.5 text-xs"
               >
-                {emailMode === 'signup' ? 'Create Supabase Account' : 'Sign In'}
+                {emailMode === 'forgot'
+                  ? lang === 'bn'
+                    ? 'রিসেট লিংক পাঠান'
+                    : 'Send Password Reset Link'
+                  : emailMode === 'signup'
+                    ? 'Create Supabase Account'
+                    : 'Sign In'}
               </button>
             </form>
           )}

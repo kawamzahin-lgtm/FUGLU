@@ -9,11 +9,11 @@
 
 ## 1. System Overview & Finalized Architecture
 
-Fuglu Collection runs on a **zero-cost, globally distributed serverless e-commerce + dual-AI automation stack** powered by **Cloudflare Pages**, **Cloudflare Workers**, **Supabase**, and **Meta Pixel & Conversions API (CAPI)**:
+Fuglu Collection runs on a **zero-cost, globally distributed serverless e-commerce + dual-AI automation stack** powered by **Cloudflare Workers + Static Assets**, **Supabase**, and **Meta Pixel & Conversions API (CAPI)**:
 
-- **Frontend & Edge CDN (Cloudflare Pages):**
-  - React 19 + TypeScript + Vite + Tailwind CSS v4 Single Page Application with SPA fallback routing (`public/_redirects`).
-  - Finalized storefront features: Editorial Home Hero, Showcase Categories (3 core + expandable dynamic categories), Shop with live search/filtering/sorting, Product Detail Modal with bilingual variations & live stock badges, Slide-over Cart Drawer with free-delivery threshold bar, Guest & Authenticated Checkout (COD + modular bKash/Nagad/SSLCommerz hooks), Public Order Tracking (`/track`), Customer Account Portal (`/account`), Promotional Landing Funnels (`/promo`), Info/Legal Pages (`/about`, `/faq`, `/contact`, `/privacy`, `/terms`), and Bilingual BN/EN toggle.
+- **Frontend & Edge CDN (Cloudflare Workers + Static Assets):**
+  - React 19 + TypeScript + Vite 8 + Tailwind CSS v4 Single Page Application served via Wrangler `[assets]` (`directory = "./dist"`, `not_found_handling = "single-page-application"`).
+  - Finalized storefront features: Editorial Home Hero, Showcase Categories (3 core + expandable dynamic categories), Shop with live search/filtering/sorting, Product Detail Modal with bilingual variations & live stock badges, Slide-over Cart Drawer with free-delivery threshold bar, Guest & Authenticated Checkout (COD + modular bKash/Nagad/SSLCommerz hooks), Public Order Tracking (`/track`), Customer Account Portal (`/account`) with password recovery, Promotional Landing Funnels (`/promo`), Info/Legal Pages (`/about`, `/faq`, `/contact`, `/privacy`, `/terms`), and Bilingual BN/EN toggle.
 - **Database, Auth, Realtime & Media Storage (Supabase Free Tier):**
   - **Supabase PostgreSQL + RLS:** Relational persistence with Row-Level Security across `categories`, `products`, `product_stock`, `promo_pages`, `orders`, `order_tracking`, `customers`, `support_tickets`, `site_settings`, and `admins`.
   - **Atomic Inventory Control (`place_order_atomic` RPC):** PL/pgSQL transaction with `FOR UPDATE` row-level locks on `product_stock` ensuring overselling is impossible and `orders` + `order_tracking` are written atomically.
@@ -75,7 +75,7 @@ Fuglu Collection runs on a **zero-cost, globally distributed serverless e-commer
 /
 ├── blueprint.md                        # Canonical master blueprint (this file)
 ├── security_spec.md                    # Supabase RLS, RBAC, PII & Edge security matrix
-├── wrangler.toml                       # Cloudflare Workers & Pages deployment config
+├── wrangler.toml                       # Cloudflare Workers & Static Assets deployment config (name = "fuglu")
 ├── .env.example                        # Safe public/worker env var template (no secrets)
 ├── metadata.json                       # Applet metadata & server-side Gemini capability
 ├── package.json                        # Dependencies (@supabase/supabase-js, @google/genai, etc.)
@@ -86,7 +86,7 @@ Fuglu Collection runs on a **zero-cost, globally distributed serverless e-commer
 │   ├── 03-meta-pixel-and-capi-configuration.txt
 │   └── 04-go-live-checklist.txt
 ├── public/
-│   └── _redirects                      # Cloudflare Pages SPA fallback routing (/* /index.html 200)
+│   └── _headers                        # Static Asset security & cache headers
 ├── workers/
 │   ├── index.ts                        # Cloudflare Worker fetch router & CORS/rate-limit guards
 │   ├── supabaseAuth.ts                 # Stateless Supabase JWT verifier & PostgREST helper

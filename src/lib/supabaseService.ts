@@ -2061,6 +2061,12 @@ export async function fetchGatewayHealthStatus(): Promise<{
 
 // ---------- Admin RBAC & Full CSV Export Helpers ----------
 
+function normalizeAdminRole(raw: unknown): AdminRole {
+  if (raw === 'super_admin') return 'super_admin';
+  if (raw === 'manager') return 'manager';
+  return 'admin';
+}
+
 export async function fetchAdminAccounts(): Promise<AdminAccountRecord[]> {
   if (shouldUseMockMode()) {
     return mockGetAdminAccounts();
@@ -2076,7 +2082,7 @@ export async function fetchAdminAccounts(): Promise<AdminAccountRecord[]> {
   return ((data || []) as Array<Record<string, unknown>>).map((row) => ({
     uid: String(row.uid || ''),
     email: String(row.email || ''),
-    role: row.role === 'super_admin' ? 'super_admin' : 'admin',
+    role: normalizeAdminRole(row.role),
     createdAt: typeof row.created_at === 'string' ? row.created_at : undefined,
     updatedAt: typeof row.updated_at === 'string' ? row.updated_at : undefined,
   }));
@@ -2095,7 +2101,7 @@ export async function fetchCurrentAdminRole(uid: string): Promise<AdminRole | nu
     .maybeSingle();
 
   if (error || !data) return null;
-  return (data as { role?: string }).role === 'super_admin' ? 'super_admin' : 'admin';
+  return normalizeAdminRole((data as { role?: unknown }).role);
 }
 
 export async function manageAdminAccount(params: {

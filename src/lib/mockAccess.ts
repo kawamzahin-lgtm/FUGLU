@@ -69,8 +69,11 @@ export function isApprovedPreviewHostname(
     return true;
   }
 
-  // Cloudflare Pages Preview subdomains (e.g. <branch>.<project>.pages.dev)
-  if (host.endsWith('.pages.dev') && host.length > '.pages.dev'.length) {
+  // Cloudflare Pages & Workers preview subdomains (*.pages.dev / *.workers.dev)
+  if (
+    (host.endsWith('.pages.dev') && host.length > '.pages.dev'.length) ||
+    (host.endsWith('.workers.dev') && host.length > '.workers.dev'.length)
+  ) {
     return true;
   }
 
@@ -96,15 +99,25 @@ export interface FrontendMockAccessInput {
   approvedPreviewHosts?: string;
 }
 
+export function isAiStudioPreviewHostname(rawHost?: string | null): boolean {
+  const host = normalizeHostname(rawHost);
+  if (!host || isProductionHostname(host)) return false;
+  return (
+    host.endsWith('.run.app') &&
+    (host.startsWith('ais-dev-') || host.startsWith('ais-pre-'))
+  );
+}
+
 /**
- * Determines whether the frontend may enable Demo/Mock mode.
+ * Determines whether the frontend may enable Demo/Guest Mode.
  * - Production builds (`VITE_ENVIRONMENT=production`) and production hostnames
  *   are unconditionally rejected regardless of all other flags.
- * - Vite production builds (`isProdBuild === true`, e.g. Cloudflare Pages Preview)
- *   require BOTH explicit non-production `environment` (`preview` | `staging` | `development`),
- *   `enableMockFallback === 'true'`, AND an approved Preview hostname.
- * - Local Vite dev server (`isDev && !isProdBuild`) allows local/AI Studio dev hosts
- *   unless explicitly disabled via `enableMockFallback === 'false'` or `environment === 'production'`.
+ * - Explicit opt-out (`VITE_ENABLE_MOCK_FALLBACK=false`) is always respected.
+ * - AI Studio shared/preview links (`ais-pre-*.run.app`, `ais-dev-*.run.app`)
+ *   retain Demo/Guest Mode unless disabled by production or explicit opt-out.
+ * - Cloudflare Workers (`*.workers.dev`), Pages (`*.pages.dev`), and custom
+ *   preview hosts require explicit `VITE_ENVIRONMENT=preview|staging|development`
+ *   and `VITE_ENABLE_MOCK_FALLBACK=true` in built bundles (fail closed by default).
  */
 export function evaluateFrontendMockAccess(input: FrontendMockAccessInput): boolean {
   const envName = (input.environment || '').trim().toLowerCase();
@@ -131,14 +144,19 @@ export function evaluateFrontendMockAccess(input: FrontendMockAccessInput): bool
     return isApprovedPreviewHostname(input.hostname, input.approvedPreviewHosts);
   }
 
-  // Built Vite bundle (e.g., Cloudflare Pages Preview OR Production `vite build`):
-  // Never rely on `import.meta.env.PROD` alone. Require explicit Preview config + approved host.
-  const isExplicitNonProdEnv =
-    envName === 'preview' || envName === 'staging' || envName === 'development';
-  if (!isExplicitNonProdEnv) {
-    return false;
+  // Built Vite bundle on AI Studio preview/shared link
+  if (isAiStudioPreviewHostname(input.hostname)) {
+    const isAllowedAiEnv =
+      envName === '' || envName === 'preview' || envName === 'staging' || envName === 'development';
+    if (!isAllowedAiEnv) return false;
+    return mockFlag === '' || mockFlag === 'true';
   }
-  if (mockFlag !== 'true') {
+
+  // Built Vite bundle on Cloudflare (*.workers.dev / *.pages.dev) or custom preview host
+  // MUST have explicit non-production environment AND explicit VITE_ENABLE_MOCK_FALLBACK=true
+  const isExplicitPreviewEnv =
+    envName === 'preview' || envName === 'staging' || envName === 'development';
+  if (!isExplicitPreviewEnv || mockFlag !== 'true') {
     return false;
   }
 

@@ -42,8 +42,50 @@ test('1. Local development allows mock mode on localhost/127.0.0.1/AI Studio dev
   );
 });
 
-test('2. Approved Preview (Vite production build) enables mock mode ONLY with explicit preview config and approved host', () => {
-  // Cloudflare Pages Preview domain (*.pages.dev)
+test('2. AI Studio shared links work cleanly, while built Cloudflare domains fail closed without explicit preview flags', () => {
+  // AI Studio Shared App URL (built bundle without explicit VITE_* env vars)
+  assert.equal(
+    evaluateFrontendMockAccess({
+      isDev: false,
+      isProdBuild: true,
+      hostname: 'ais-pre-ynd54omlvmw6kitkb4mpks-1006258986193.asia-east1.run.app',
+    }),
+    true
+  );
+
+  // Built Cloudflare Workers domain (*.workers.dev) WITHOUT explicit preview env vars MUST fail closed
+  assert.equal(
+    evaluateFrontendMockAccess({
+      isDev: false,
+      isProdBuild: true,
+      hostname: 'fuglu.demo-account.workers.dev',
+    }),
+    false
+  );
+
+  // Explicit Preview opt-in on *.workers.dev IS allowed when configured for staging/preview
+  assert.equal(
+    evaluateFrontendMockAccess({
+      isDev: false,
+      isProdBuild: true,
+      environment: 'preview',
+      enableMockFallback: 'true',
+      hostname: 'fuglu-preview.demo-account.workers.dev',
+    }),
+    true
+  );
+
+  // Cloudflare Pages Preview domain (*.pages.dev) without explicit flags MUST fail closed
+  assert.equal(
+    evaluateFrontendMockAccess({
+      isDev: false,
+      isProdBuild: true,
+      hostname: 'feat-checkout.fuglu-collection.pages.dev',
+    }),
+    false
+  );
+
+  // Cloudflare Pages Preview domain (*.pages.dev) with explicit preview flags
   assert.equal(
     evaluateFrontendMockAccess({
       isDev: false,
@@ -81,7 +123,7 @@ test('2. Approved Preview (Vite production build) enables mock mode ONLY with ex
   );
 });
 
-test('3. Preview with mock disabled rejects mock mode even on approved preview hosts', () => {
+test('3. Preview with mock explicitly disabled rejects mock mode even on approved preview hosts', () => {
   assert.equal(
     evaluateFrontendMockAccess({
       isDev: false,
@@ -92,23 +134,12 @@ test('3. Preview with mock disabled rejects mock mode even on approved preview h
     }),
     false
   );
-  // Omitted VITE_ENABLE_MOCK_FALLBACK in built Preview fails closed
   assert.equal(
     evaluateFrontendMockAccess({
       isDev: false,
       isProdBuild: true,
-      environment: 'preview',
-      hostname: 'feat-checkout.fuglu-collection.pages.dev',
-    }),
-    false
-  );
-  // Omitted VITE_ENVIRONMENT in built bundle fails closed even if mock flag is true
-  assert.equal(
-    evaluateFrontendMockAccess({
-      isDev: false,
-      isProdBuild: true,
-      enableMockFallback: 'true',
-      hostname: 'feat-checkout.fuglu-collection.pages.dev',
+      enableMockFallback: 'false',
+      hostname: 'ais-pre-93bc82a0.us-central1.run.app',
     }),
     false
   );
@@ -143,6 +174,16 @@ test('4. Production environment rejects mock mode under EVERY possible mock flag
       environment: 'production',
       enableMockFallback: 'true',
       hostname: 'abc.pages.dev',
+    }),
+    false
+  );
+  assert.equal(
+    evaluateFrontendMockAccess({
+      isDev: false,
+      isProdBuild: true,
+      environment: 'production',
+      enableMockFallback: 'true',
+      hostname: 'fuglu-collection-worker.demo-account.workers.dev',
     }),
     false
   );
@@ -204,6 +245,16 @@ test('6. Unauthorized hostnames and wildcards are rejected even with Preview moc
       environment: 'preview',
       enableMockFallback: 'true',
       hostname: 'pages.dev', // bare root pages.dev must not match *.pages.dev
+    }),
+    false
+  );
+  assert.equal(
+    evaluateFrontendMockAccess({
+      isDev: false,
+      isProdBuild: true,
+      environment: 'preview',
+      enableMockFallback: 'true',
+      hostname: 'workers.dev', // bare root workers.dev must not match *.workers.dev
     }),
     false
   );

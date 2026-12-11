@@ -149,6 +149,42 @@ export async function signUpWithSupabaseEmailPassword(
   };
 }
 
+export async function sendSupabasePasswordReset(
+  email: string,
+  redirectPath = '/account'
+): Promise<void> {
+  if (!supabase) {
+    throw new Error(
+      'Supabase is not configured yet. Password recovery requires live Supabase Auth.'
+    );
+  }
+  const cleanEmail = email.trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new Error('Please enter a valid email address.');
+  }
+  const cleanPath = redirectPath.startsWith('/') ? redirectPath : `/${redirectPath}`;
+  const redirectTo = `${window.location.origin}${cleanPath}`;
+  const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
+    redirectTo,
+  });
+  if (error) {
+    throw new Error(error.message || 'Unable to send password recovery email.');
+  }
+}
+
+export async function updateSupabasePassword(newPassword: string): Promise<void> {
+  if (!supabase) {
+    throw new Error('Supabase Auth is not configured.');
+  }
+  if (newPassword.length < 6) {
+    throw new Error('Password must be at least 6 characters long.');
+  }
+  const { error } = await supabase.auth.updateUser({ password: newPassword });
+  if (error) {
+    throw new Error(error.message || 'Could not update password.');
+  }
+}
+
 export async function signOutSupabase(): Promise<void> {
   if (!supabase) return;
   await supabase.auth.signOut().catch(() => {});

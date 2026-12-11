@@ -627,7 +627,7 @@ export async function verifyAdminRole(
   user: VerifiedSupabaseUser,
   env: WorkerEnv,
   requestHost?: string
-): Promise<'super_admin' | 'admin' | null> {
+): Promise<'super_admin' | 'admin' | 'manager' | null> {
   if (!user.emailVerified) return null;
   if (isMockFallbackAllowed(env, requestHost) && user.accessToken === 'mock-admin-token') {
     return 'super_admin';
@@ -651,7 +651,7 @@ export async function verifyAdminRole(
   if (!res || !res.ok) return null;
   const rows = (await res.json().catch(() => [])) as Array<{ role?: string }>;
   const role = rows[0]?.role;
-  return role === 'super_admin' || role === 'admin' ? role : null;
+  return role === 'super_admin' || role === 'admin' || role === 'manager' ? role : null;
 }
 
 export async function uploadBinaryToSupabaseStorage(params: {

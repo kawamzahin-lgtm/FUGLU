@@ -57,7 +57,7 @@ const VALID_PAYMENT_VERIFICATION = new Set<PaymentVerificationStatus>([
 const VALID_TICKET_STATUSES = new Set<SupportTicket['status']>(['open', 'in_progress', 'resolved']);
 
 async function requireAuthenticatedAdmin(request: Request, env: WorkerEnv): Promise<
-  | { ok: true; user: VerifiedSupabaseUser; role: 'super_admin' | 'admin' }
+  | { ok: true; user: VerifiedSupabaseUser; role: 'super_admin' | 'admin' | 'manager' }
   | { ok: false; res: Response }
 > {
   const reqHost = resolveRequestMockHostname(request);

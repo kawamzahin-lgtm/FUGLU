@@ -277,6 +277,7 @@ export default function App() {
   const [customerOrders, setCustomerOrders] = useState<Order[]>([]);
   const [isAdminUser, setIsAdminUser] = useState(false);
   const [adminName, setAdminName] = useState<string | null>(null);
+  const [passwordRecoveryPending, setPasswordRecoveryPending] = useState(false);
 
   useEffect(() => {
     try {
@@ -447,7 +448,11 @@ export default function App() {
         }
       });
 
-      const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
+      const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
+        if (event === 'PASSWORD_RECOVERY') {
+          setPasswordRecoveryPending(true);
+          setRoute('account');
+        }
         if (session?.user) {
           hasLiveSupabaseUser = true;
           if (mockAllowed) setMockSessionRole('none');
@@ -2334,6 +2339,8 @@ export default function App() {
                 onToggleWishlist={handleToggleWishlist}
                 onProfileUpdated={(updated) => setCustomer(updated)}
                 onLogout={handleLogout}
+                passwordRecoveryPending={passwordRecoveryPending}
+                onPasswordRecoveryComplete={() => setPasswordRecoveryPending(false)}
               />
             )}
 

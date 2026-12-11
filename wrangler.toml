@@ -1,4 +1,4 @@
-name = "fuglu-collection-worker"
+name = "fuglu"
 main = "workers/index.ts"
 compatibility_date = "2026-06-01"
 compatibility_flags = ["nodejs_compat"]

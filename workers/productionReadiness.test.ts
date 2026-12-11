@@ -1637,13 +1637,22 @@ test('Atomic Product & Inventory Synchronization (save_product_atomic): successf
   }
 });
 
-test('Cloudflare Workers Static Assets: wrangler.toml config, SPA fallback, and /api/* 404 isolation', async () => {
+test('Cloudflare Workers Static Assets: wrangler.toml config, no _redirects loop, ESM vite config, SPA fallback, and /api/* 404 isolation', async () => {
   const wranglerToml = fs.readFileSync(path.resolve(process.cwd(), 'wrangler.toml'), 'utf-8');
+  assert.match(wranglerToml, /^name\s*=\s*"fuglu"/m);
   assert.match(wranglerToml, /\[assets\]/);
   assert.match(wranglerToml, /directory\s*=\s*"\.\/dist"/);
   assert.match(wranglerToml, /binding\s*=\s*"ASSETS"/);
   assert.match(wranglerToml, /not_found_handling\s*=\s*"single-page-application"/);
   assert.match(wranglerToml, /run_worker_first\s*=\s*\[.*\/api\/\*/);
+
+  // Ensure public/_redirects is removed so Cloudflare Static Assets never hits [code: 100324] infinite loop
+  assert.equal(fs.existsSync(path.resolve(process.cwd(), 'public/_redirects')), false);
+
+  // Ensure vite.config.ts uses import.meta.dirname rather than CommonJS __dirname
+  const viteConfig = fs.readFileSync(path.resolve(process.cwd(), 'vite.config.ts'), 'utf-8');
+  assert.ok(viteConfig.includes('import.meta.dirname'));
+  assert.equal(viteConfig.includes('__dirname'), false);
 
   const env = makeEnv({
     ASSETS: {
@@ -1698,4 +1707,57 @@ test('Cloudflare Workers Static Assets: wrangler.toml config, SPA fallback, and 
   );
   assert.equal(missingJs.status, 404);
 });
+
+test('Manager role support: migration 010 & /api/admin/* access without hardcoded passwords', async () => {
+  const mig10Path = path.resolve(process.cwd(), 'supabase/migrations/010_manager_role_support.sql');
+  const sql = fs.readFileSync(mig10Path, 'utf-8');
+  assert.ok(sql.includes("check (role in ('super_admin', 'admin', 'manager'))"));
+  assert.ok(sql.includes("p_role not in ('manager', 'admin', 'super_admin')"));
+  assert.ok(sql.includes('fuglucollection@gmail.com'));
+  assert.equal(sql.includes('12345678'), false);
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+    if (u.pathname === '/auth/v1/user') {
+      const auth = new Headers(init?.headers).get('Authorization') || '';
+      if (auth === 'Bearer manager-jwt') {
+        return Response.json({
+          id: 'uid-manager',
+          email: 'fuglucollection@gmail.com',
+          email_confirmed_at: '2026-12-11T00:00:00Z',
+        });
+      }
+      return Response.json({ error: 'unauthorized' }, { status: 401 });
+    }
+    if (u.pathname === '/rest/v1/admins') {
+      return Response.json(
+        u.search.includes('uid-manager')
+          ? [{ uid: 'uid-manager', role: 'manager' }]
+          : []
+      );
+    }
+    if (u.pathname === '/rest/v1/email_logs') {
+      return Response.json([{ id: 'eml-mgr', template: 'order_placed', status: 'sent' }]);
+    }
+    return Response.json([]);
+  }) as typeof fetch;
+
+  try {
+    const env = makeEnv();
+    const res = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/api/admin/email-logs', {
+        headers: { Authorization: 'Bearer manager-jwt' },
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+    const data = (await res.json()) as { ok: boolean; logs: unknown[] };
+    assert.equal(data.ok, true);
+    assert.equal(data.logs.length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 

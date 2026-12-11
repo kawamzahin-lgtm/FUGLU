@@ -132,8 +132,9 @@ export function AdminRolesSection({
 
           {!isSuperAdmin && (
             <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
-              Your account has standard <span className="font-mono-num">admin</span> privileges.
-              Role modifications require a <span className="font-mono-num">super_admin</span>.
+              Your account has <span className="font-mono-num">{currentRole || 'admin'}</span> privileges.
+              You can read, write, and test storefront, catalog, order, CMS, and AI features.
+              Admin role modifications require a <span className="font-mono-num">super_admin</span>.
             </div>
           )}
 
@@ -175,7 +176,8 @@ export function AdminRolesSection({
               onChange={(e) => setTargetRole(e.target.value as AdminRole)}
               className="atelier-input text-xs py-2 disabled:opacity-60"
             >
-              <option value="admin">Admin (Catalog, Orders & CMS)</option>
+              <option value="manager">Manager (Read, Write &amp; Test All Features)</option>
+              <option value="admin">Admin (Catalog, Orders &amp; CMS)</option>
               <option value="super_admin">Super Admin (Full RBAC + Admin Management)</option>
             </select>
           </div>
