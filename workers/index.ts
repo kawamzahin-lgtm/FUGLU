@@ -1672,6 +1672,22 @@ export async function handleWorkerRequest(
     return attachCors(await handleClientErrorTelemetry(request), cors);
   }
 
+  if (env.ASSETS && typeof env.ASSETS.fetch === 'function') {
+    try {
+      const assetRes = await env.ASSETS.fetch(request);
+      if (assetRes.status !== 404) {
+        return attachCors(assetRes, cors);
+      }
+      const indexReq = new Request(new URL('/', request.url), request);
+      const indexRes = await env.ASSETS.fetch(indexReq);
+      if (indexRes.status !== 404) {
+        return attachCors(indexRes, cors);
+      }
+    } catch {
+      // Fallback to 404 if asset fetch fails
+    }
+  }
+
   void fetchWithTimeout;
   return attachCors(Response.json({ error: 'Worker route not found.' }, { status: 404 }), cors);
 }

@@ -3,6 +3,10 @@ main = "workers/index.ts"
 compatibility_date = "2026-06-01"
 compatibility_flags = ["nodejs_compat"]
 
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+
 [vars]
 ENVIRONMENT = "production"
 ENABLE_MOCK_FALLBACK = "false"

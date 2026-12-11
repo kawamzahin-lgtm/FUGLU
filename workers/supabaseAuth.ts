@@ -8,6 +8,10 @@ export interface CloudflareRateLimitBinding {
   limit(opts: { key: string; delta?: number }): Promise<{ success: boolean }>;
 }
 
+export interface CloudflareAssetsBinding {
+  fetch(request: Request): Promise<Response>;
+}
+
 export interface WorkerEnv {
   ENVIRONMENT?: string;
   APP_URL?: string;
@@ -30,6 +34,7 @@ export interface WorkerEnv {
   EMAIL_WEBHOOK_URL?: string;
   EMAIL_FROM?: string;
   RATE_LIMITER?: CloudflareRateLimitBinding;
+  ASSETS?: CloudflareAssetsBinding;
   // TODO: REMOVE BEFORE PRODUCTION
   ENABLE_MOCK_FALLBACK?: string;
 }
