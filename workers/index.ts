@@ -1672,16 +1672,30 @@ export async function handleWorkerRequest(
     return attachCors(await handleClientErrorTelemetry(request), cors);
   }
 
-  if (env.ASSETS && typeof env.ASSETS.fetch === 'function') {
+  if (
+    !url.pathname.startsWith('/api/') &&
+    env.ASSETS &&
+    typeof env.ASSETS.fetch === 'function'
+  ) {
     try {
       const assetRes = await env.ASSETS.fetch(request);
       if (assetRes.status !== 404) {
         return attachCors(assetRes, cors);
       }
-      const indexReq = new Request(new URL('/', request.url), request);
-      const indexRes = await env.ASSETS.fetch(indexReq);
-      if (indexRes.status !== 404) {
-        return attachCors(indexRes, cors);
+      const isReadMethod = request.method === 'GET' || request.method === 'HEAD';
+      const isStaticAssetExt =
+        /\.(js|css|map|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|eot|json|xml|txt)$/i.test(
+          url.pathname
+        );
+      if (isReadMethod && !isStaticAssetExt) {
+        const indexReq = new Request(new URL('/', request.url), {
+          method: request.method,
+          headers: request.headers,
+        });
+        const indexRes = await env.ASSETS.fetch(indexReq);
+        if (indexRes.status !== 404) {
+          return attachCors(indexRes, cors);
+        }
       }
     } catch {
       // Fallback to 404 if asset fetch fails

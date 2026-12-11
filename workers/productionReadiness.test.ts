@@ -1636,3 +1636,66 @@ test('Atomic Product & Inventory Synchronization (save_product_atomic): successf
     globalThis.fetch = originalFetch;
   }
 });
+
+test('Cloudflare Workers Static Assets: wrangler.toml config, SPA fallback, and /api/* 404 isolation', async () => {
+  const wranglerToml = fs.readFileSync(path.resolve(process.cwd(), 'wrangler.toml'), 'utf-8');
+  assert.match(wranglerToml, /\[assets\]/);
+  assert.match(wranglerToml, /directory\s*=\s*"\.\/dist"/);
+  assert.match(wranglerToml, /binding\s*=\s*"ASSETS"/);
+  assert.match(wranglerToml, /not_found_handling\s*=\s*"single-page-application"/);
+  assert.match(wranglerToml, /run_worker_first\s*=\s*\[.*\/api\/\*/);
+
+  const env = makeEnv({
+    ASSETS: {
+      fetch: async (req: Request) => {
+        const u = new URL(req.url);
+        if (u.pathname === '/' || u.pathname === '/index.html') {
+          return new Response('<!doctype html><html><body>SPA Root</body></html>', {
+            status: 200,
+            headers: { 'Content-Type': 'text/html; charset=utf-8' },
+          });
+        }
+        if (u.pathname === '/assets/app.js') {
+          return new Response('console.log("ok");', {
+            status: 200,
+            headers: { 'Content-Type': 'application/javascript' },
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      },
+    },
+  });
+
+  // 1. Direct static asset served
+  const jsRes = await handleWorkerRequest(
+    new Request('https://fuglucollection.com/assets/app.js', { method: 'GET' }),
+    env
+  );
+  assert.equal(jsRes.status, 200);
+  assert.ok((await jsRes.text()).includes('console.log'));
+
+  // 2. SPA client route falls back to index.html
+  const spaRes = await handleWorkerRequest(
+    new Request('https://fuglucollection.com/product/emerald-velvet-three-piece', { method: 'GET' }),
+    env
+  );
+  assert.equal(spaRes.status, 200);
+  assert.ok((await spaRes.text()).includes('SPA Root'));
+
+  // 3. Unknown /api/* route MUST return 404 JSON, never index.html
+  const api404 = await handleWorkerRequest(
+    new Request('https://fuglucollection.com/api/non-existent-endpoint', { method: 'GET' }),
+    env
+  );
+  assert.equal(api404.status, 404);
+  const apiBody = (await api404.json()) as { error?: string };
+  assert.equal(apiBody.error, 'Worker route not found.');
+
+  // 4. Missing static JS/CSS file MUST return 404, never index.html
+  const missingJs = await handleWorkerRequest(
+    new Request('https://fuglucollection.com/assets/missing-chunk.js', { method: 'GET' }),
+    env
+  );
+  assert.equal(missingJs.status, 404);
+});
+
