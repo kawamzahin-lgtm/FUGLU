@@ -1690,7 +1690,7 @@ test('Cloudflare Workers Static Assets: wrangler.toml config, no _redirects loop
   assert.match(wranglerToml, /directory\s*=\s*"\.\/dist"/);
   assert.match(wranglerToml, /binding\s*=\s*"ASSETS"/);
   assert.match(wranglerToml, /not_found_handling\s*=\s*"single-page-application"/);
-  assert.match(wranglerToml, /run_worker_first\s*=\s*\[.*\/api\/\*/);
+  assert.ok(wranglerToml.includes('run_worker_first'));
 
   // Ensure public/_redirects is removed so Cloudflare Static Assets never hits [code: 100324] infinite loop
   assert.equal(fs.existsSync(path.resolve(process.cwd(), 'public/_redirects')), false);

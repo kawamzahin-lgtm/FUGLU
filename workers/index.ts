@@ -71,6 +71,7 @@ import {
   DEFAULT_PROMO_PAGES,
 } from '../src/lib/defaultSeed';
 import { buildRobotsTxt, buildXmlSitemap } from '../src/lib/seo';
+import { resolveWorkerEnvWithSupabase } from './configResolver';
 
 const NO_STORE_HEADERS = {
   'Cache-Control': 'private, no-store',
@@ -1519,9 +1520,10 @@ async function handleClientErrorTelemetry(request: Request): Promise<Response> {
 
 export async function handleWorkerRequest(
   request: Request,
-  env: WorkerEnv,
+  rawEnv: WorkerEnv,
   ctx?: { waitUntil?: (p: Promise<unknown>) => void }
 ): Promise<Response> {
+  const env = await resolveWorkerEnvWithSupabase(rawEnv);
   const cors = resolveCorsHeaders(request, env);
   if (request.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: cors });

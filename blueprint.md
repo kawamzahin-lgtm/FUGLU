@@ -156,3 +156,15 @@ Fuglu Collection runs on a **zero-cost, globally distributed serverless e-commer
 - **Commercial Invoices & Edge APIs (`agentA`, `agentB`, `pdfInvoice`):** Finalized (`workers/index.ts`, `workers/adminApi.ts`, `workers/sslcommerz.ts`, `workers/pdfInvoice.ts`, `workers/mediaPipeline.ts`) with embedded Hind Siliguri Unicode WOFF rendering via `pdf-lib` + `@pdf-lib/fontkit` supporting both Bengali (`bn`) and English (`en`) invoices.
 - **Meta Pixel, GTM & Server-Side CAPI Deduplication:** Finalized (`src/lib/metaTracking.ts`, `workers/metaCapi.ts`).
 - **Offline Test Mode (Pre-Launch Preview Only):** Active via `src/lib/mockStore.ts` & `workers/mockFallback.ts` (`// TODO: REMOVE BEFORE PRODUCTION`); complete SQL/Cloudflare/Meta setup & removal checklist lives in `setup-instructions/`.
+
+---
+
+## 5. Cloudflare Deployment Routing & Billing Optimization
+
+- **Cloudflare Workers Static Assets Routing Fix (`wrangler.toml`):**
+  - Resolved deployment error `Invalid routes in run_worker_first: '/api/*': rule '/*' makes it redundant`.
+  - Configured non-redundant `run_worker_first = ["/*", "!/assets/*", "!/favicon.ico"]` ensuring dynamic API requests, SSR SEO rendering, XML sitemaps, and robots.txt correctly invoke the worker while static assets (`/assets/*`) are served directly via Cloudflare's edge CDN infrastructure without unnecessary worker execution.
+- **Cloudflare Billing & Resource Optimization:**
+  - **Zero Worker Invocation on Static Assets:** Static JS/CSS/image bundles in `dist/` bypass worker invocation entirely (`!/assets/*`).
+  - **Smart Edge Caching:** Storefront responses and public assets utilize optimized Cache-Control headers (`public, max-age=30, s-maxage=45, stale-while-revalidate=90`) while authenticated customer, checkout, and admin responses enforce strict `private, no-store` headers.
+  - **Rate Limiting:** Cloudflare native rate-limiting binding (`RATE_LIMITER` namespace `1001`, limit 120 / 60s) protects against abuse without paid external dependencies.
