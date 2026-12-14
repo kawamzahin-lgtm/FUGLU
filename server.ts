@@ -76,7 +76,7 @@ async function startServer() {
   app.set('trust proxy', true);
 
   // Preserve raw bytes on /api/* so JSON, SSLCommerz form-urlencoded callbacks, and multipart image uploads all work cleanly
-  app.use('/api/*', express.raw({ type: '*/*', limit: '6mb' }));
+  app.use('/api/*', express.raw({ type: '*/*', limit: '16mb' }));
 
   // Proxy /api/*, /robots.txt, and /sitemap.xml requests through the unified Cloudflare Worker fetch handler
   app.all(['/api/*', '/robots.txt', '/sitemap.xml'], async (req, res) => {

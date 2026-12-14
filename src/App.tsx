@@ -24,6 +24,8 @@ import {
   TiltShowcaseCard,
 } from './components/MotionPrimitives';
 import {
+  buildMessengerUrl,
+  buildWhatsAppUrl,
   formatBDT,
   formatCartItemKey,
   getDescendantCategoryIds,
@@ -154,6 +156,7 @@ function parsePathname(pathname: string): {
   route: ActiveRoute;
   productSlug?: string;
   categorySlug?: string;
+  promoSlug?: string;
 } {
   const clean = pathname.replace(/\/+$/, '') || '/';
   if (clean.startsWith('/product/')) {
@@ -163,7 +166,10 @@ function parsePathname(pathname: string): {
     return { route: 'shop', categorySlug: decodeURIComponent(clean.slice('/category/'.length)) };
   }
   if (clean === '/promo' || clean.startsWith('/promo/')) {
-    return { route: 'promo' };
+    const promoSlug = clean.startsWith('/promo/')
+      ? decodeURIComponent(clean.slice('/promo/'.length))
+      : undefined;
+    return { route: 'promo', ...(promoSlug ? { promoSlug } : {}) };
   }
   if (clean === '/admin/login') {
     return { route: 'admin' };
@@ -219,6 +225,12 @@ export default function App() {
   );
   const [pendingCategorySlug, setPendingCategorySlug] = useState<string | undefined>(
     () => parsePathname(window.location.pathname).categorySlug
+  );
+  const [pendingPromoSlug, setPendingPromoSlug] = useState<string | undefined>(
+    () => parsePathname(window.location.pathname).promoSlug
+  );
+  const [activePromoSlug, setActivePromoSlug] = useState<string | undefined>(
+    () => parsePathname(window.location.pathname).promoSlug
   );
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [showAnnouncement, setShowAnnouncement] = useState(true);
@@ -309,6 +321,19 @@ export default function App() {
         setSelectedCategoryId('all');
         setSelectedSubcategoryId('all');
       }
+      if (parsed.promoSlug) {
+        const matchedPromo = promoPages.find(
+          (p) => p.slug === parsed.promoSlug && p.isPublished !== false
+        );
+        if (matchedPromo) {
+          setActivePromoSlug(matchedPromo.slug);
+        } else {
+          setActivePromoSlug(undefined);
+          setRoute('not_found');
+        }
+      } else {
+        setActivePromoSlug(undefined);
+      }
       if (parsed.productSlug) {
         const matched = products.find((p) => p.slug === parsed.productSlug);
         setActiveProduct(matched || null);
@@ -318,7 +343,7 @@ export default function App() {
     }
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
-  }, [products, categories]);
+  }, [products, categories, promoPages]);
 
   // Live Supabase public storefront subscription + lightweight product_stock deltas
   useEffect(() => {
@@ -520,12 +545,39 @@ export default function App() {
     }
   }, [pendingCategorySlug, categories]);
 
+  // Open deep-linked /promo/:slug once promoPages are available
+  useEffect(() => {
+    if (pendingPromoSlug && promoPages.length > 0) {
+      const match = promoPages.find(
+        (p) => p.slug === pendingPromoSlug && p.isPublished !== false
+      );
+      if (match) {
+        setActivePromoSlug(match.slug);
+        setRoute('promo');
+      } else {
+        setActivePromoSlug(undefined);
+        setRoute('not_found');
+      }
+      setPendingPromoSlug(undefined);
+    }
+  }, [pendingPromoSlug, promoPages]);
+
   const activeCategoryForSeo = useMemo(
     () =>
       selectedCategoryId !== 'all'
         ? categories.find((c) => c.id === selectedCategoryId) || null
         : null,
     [categories, selectedCategoryId]
+  );
+
+  const activePromoForSeo = useMemo(
+    () =>
+      route === 'promo'
+        ? activePromoSlug
+          ? promoPages.find((p) => p.slug === activePromoSlug) || null
+          : promoPages[0] || null
+        : null,
+    [route, activePromoSlug, promoPages]
   );
 
   // Dynamic SEO metadata, canonical URL, Search Console verification, and JSON-LD structured data
@@ -557,7 +609,7 @@ export default function App() {
       pathname: window.location.pathname,
       cms: activeCms,
       activeProduct,
-      activePromo: route === 'promo' ? promoPages[0] || null : null,
+      activePromo: activePromoForSeo,
       activeCategory: activeCategoryForSeo,
     });
 
@@ -602,7 +654,7 @@ export default function App() {
       document.head.appendChild(ldScript);
     }
     ldScript.textContent = JSON.stringify(graphs);
-  }, [activeCms, lang, route, activeProduct, activeCategoryForSeo, promoPages, categories, trackingConfig]);
+  }, [activeCms, lang, route, activeProduct, activeCategoryForSeo, activePromoForSeo, categories, trackingConfig]);
 
   // Debounced Search event tracking on Shop catalog queries
   useEffect(() => {
@@ -624,6 +676,7 @@ export default function App() {
     setRoute(next);
     setMobileMenuOpen(false);
     setActiveProduct(null);
+    setActivePromoSlug(undefined);
     if (pushUrl && next !== 'not_found') {
       const targetPath = ROUTE_PATHS[next] || '/';
       if (window.location.pathname !== targetPath) {
@@ -2304,6 +2357,16 @@ export default function App() {
                 promoPages={promoPages}
                 products={products}
                 lang={lang}
+                activePromoSlug={activePromoSlug}
+                onOpenPromoSlug={(slug) => {
+                  setActivePromoSlug(slug);
+                  const promoPath = `/promo/${encodeURIComponent(slug)}`;
+                  if (window.location.pathname !== promoPath) {
+                    window.history.pushState({ route: 'promo', promoSlug: slug }, '', promoPath);
+                  }
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                onViewAllPromos={() => navigateTo('promo')}
                 onOrderPromoProduct={(prod, promoPageId) => {
                   const v = prod.variants[0];
                   if (v) handleAddToCart(prod, v.id, 1, true, promoPageId);
@@ -2437,16 +2500,32 @@ export default function App() {
                     Instagram
                   </a>
                 )}
-                {activeCms.socialLinks.whatsappNumber && (
-                  <a
-                    href={`https://wa.me/${activeCms.socialLinks.whatsappNumber.replace(/[^0-9]/g, '')}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="hover:text-[#D7B673] hover:underline transition-colors"
-                  >
-                    WhatsApp
-                  </a>
-                )}
+                {(() => {
+                  const waUrl = buildWhatsAppUrl(activeCms.socialLinks.whatsappNumber);
+                  return waUrl ? (
+                    <a
+                      href={waUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="hover:text-[#D7B673] hover:underline transition-colors"
+                    >
+                      WhatsApp
+                    </a>
+                  ) : null;
+                })()}
+                {(() => {
+                  const messengerUrl = buildMessengerUrl(activeCms.socialLinks.messengerUsername);
+                  return messengerUrl ? (
+                    <a
+                      href={messengerUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="hover:text-[#D7B673] hover:underline transition-colors"
+                    >
+                      Messenger
+                    </a>
+                  ) : null;
+                })()}
               </div>
             </div>
 

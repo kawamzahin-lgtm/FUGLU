@@ -1,0 +1,863 @@
+# FUGLU COLLECTION — FINAL PHASE 3 & PHASE 4 EXECUTION DIRECTIVES
+
+## GLOBAL EXECUTION RULES — MANDATORY FOR BOTH PHASES
+
+You are working on the existing FUGLU COLLECTION repository.
+
+Your task is to IMPLEMENT the remaining approved requirements, verify them, update the project constitution and documentation, and push the completed changes to the connected GitHub repository.
+
+This is an execution task, NOT a planning, brainstorming, or proposal task.
+
+### 1. AUTHORITATIVE PROJECT DOCUMENTS — READ FIRST
+
+Before modifying anything:
+
+1. Inspect the complete existing repository.
+2. Locate and read the latest `FINAL-CONSTITUTION.md`.
+3. Locate and read the latest approved architecture document / architecture specification.
+4. Read the current project blueprint, security specifications, deployment configuration, existing migrations, setup instructions, and relevant implementation files.
+5. Inspect the latest Phase 2 implementation and its tests.
+6. Inspect the existing Git branch, working tree, remotes, and recent commits.
+
+Authority order:
+
+1. Latest approved `FINAL-CONSTITUTION.md`.
+2. Latest approved architecture document.
+3. Approved FUGLU feature requirements and owner decisions.
+4. Existing implementation and verified technical evidence.
+
+The latest constitution is the permanent governing document for all future development.
+
+**If `FINAL-CONSTITUTION.md` is missing, unreadable, or conflicts with the architecture in a way that requires an owner decision, STOP the affected implementation and report the exact conflict. Do not invent, reconstruct, overwrite, or silently modify the constitution.**
+
+Do not follow outdated blueprint recommendations when they conflict with the latest approved constitution.
+
+### 2. STRICT ARCHITECTURE PROTECTION
+
+Preserve the existing production architecture and working code.
+
+The current audited implementation includes:
+
+- React 19 + TypeScript + Vite 8 + Tailwind CSS 4.
+- Cloudflare Workers + Static Assets.
+- Express local development / SSR bridge.
+- Supabase PostgreSQL, Auth, Storage and Realtime.
+- Cloudflare Turnstile and native Rate Limiting.
+- SSLCommerz payment integration.
+- Google Gemini Agent A and Agent B.
+- Existing Meta Pixel / Meta CAPI and tracking infrastructure.
+
+These are audit findings, not permission to redesign the architecture. Verify the current repository and constitution before making changes.
+
+DO NOT:
+
+- Rebuild the application from scratch.
+- Replace the current stack without explicit owner approval.
+- Migrate to Next.js, Firebase, another database, or another hosting platform merely because it is an alternative.
+- Introduce microservices, unnecessary frameworks, or unnecessary infrastructure.
+- Mix Digital Point Fashion with FUGLU.
+- Replace real functionality with mock data or demonstration functionality.
+- Change the approved brand identity, categories, pricing logic, payment logic, or customer workflows without authorization.
+- Delete working functionality simply to make the codebase smaller.
+
+### 3. EXISTING CODE MUST BE REUSED
+
+Use the existing implementation wherever it is correct.
+
+Inspect the actual code before changing it. Fix the root cause instead of creating duplicate implementations.
+
+Do not create a second SEO engine, tracking engine, authentication system, payment handler, backup mechanism, or AI agent when an existing module can be safely corrected and extended.
+
+### 4. MANDATORY CODE CLEANUP
+
+During each phase, perform evidence-based cleanup.
+
+Inspect and safely remove or consolidate:
+
+- Unused and unreferenced functions.
+- Dead or unreachable code.
+- Unused components, hooks, imports, variables and types.
+- Duplicate or redundant implementations.
+- Obsolete API endpoints and handlers.
+- Unnecessary dependencies.
+- Redundant CSS and styles.
+- Abandoned mocks, demos and development-only code that create production risk.
+- Outdated configuration and documentation.
+
+Before deleting anything, verify all routes, imports, dynamic imports, runtime references, tests, integrations, build dependencies and deployment requirements.
+
+Never delete required code blindly.
+
+### 5. SECURITY AND DATA INTEGRITY
+
+All important operations must be server-authoritative.
+
+Enforce:
+
+- Backend authentication and role authorization.
+- Supabase RLS and least-privilege access.
+- Secure secret management.
+- Input validation and output sanitization.
+- Webhook signature/provider verification.
+- Idempotency for payments, webhooks, refunds and tracking events.
+- Atomic inventory and order operations.
+- Customer data isolation.
+- No public exposure of admin, financial, or service-role data.
+- No secrets in frontend bundles, Git history, logs or documentation.
+- No public production mock/demo bypass.
+- Appropriate private/no-store caching for customer, checkout, account and admin responses.
+
+Do not weaken existing security controls to make a test pass.
+
+### 6. TESTING AND HONEST REPORTING
+
+Run the actual repository scripts and tools.
+
+At minimum, where applicable:
+
+- Full automated test suite.
+- TypeScript type check.
+- Production build.
+- Relevant integration tests.
+- Authorization and negative security tests.
+- Regression tests.
+- Deployment configuration checks.
+
+Do not claim a test passed if it was not executed.
+
+Clearly distinguish:
+
+- Implemented in code.
+- Verified by automated tests.
+- Verified against a live service.
+- Pending credentials or owner action.
+- Blocked by an external provider.
+
+Never fabricate API responses, account connections, tracking events, campaign results, or successful production deployment.
+
+### 7. GITHUB AND DOCUMENTATION
+
+After each phase:
+
+1. Update the existing documentation and blueprint.
+2. Update the feature status matrix with evidence-based statuses.
+3. Update `FINAL-CONSTITUTION.md` only when a legitimate approved clarification or implementation rule needs to be incorporated. Preserve its existing rules and history.
+4. Ensure the constitution remains the canonical source of truth for subsequent work.
+5. Commit the changes to the existing repository.
+6. Push to the connected GitHub repository and appropriate existing branch, provided the repository connection permits it.
+7. Do not rewrite Git history or force-push.
+8. Report the commit hash and push result.
+
+Never include credentials, secret values, customer information, or private production data in commits.
+
+If GitHub push is unavailable, do not claim it succeeded. Report the exact blocker.
+
+---
+
+# PHASE 3 — SEO, PERFORMANCE, TRACKING, ADVERTISING & REPORTING
+
+## OBJECTIVE
+
+Implement and verify the remaining approved requirements corresponding to Feature IDs 45–69.
+
+Do not merely generate a plan or audit report. Implement the applicable code changes in the existing repository.
+
+### A. SEO AND CRAWLER DELIVERY — FEATURES 45–51
+
+Implement and verify:
+
+- Feature 45: Basic SEO.
+- Feature 46: Unique page titles and meta descriptions.
+- Feature 47: Dynamic XML sitemap.
+- Feature 48: Dynamic product/category SEO on actual Cloudflare Workers production routing.
+- Feature 49: Canonical URLs and valid JSON-LD structured data.
+- Feature 50: Google Search Console readiness and owner verification instructions.
+- Feature 51: Facebook/WhatsApp Open Graph link previews.
+
+CRITICAL EXISTING DEFECT:
+
+The audit reports that `server.ts` invokes `renderDynamicSeoHtml`, while the Cloudflare production Worker path in `workers/index.ts` may return raw `dist/index.html` without invoking the SEO renderer.
+
+Fix the actual production Worker response path.
+
+Requirements:
+
+1. Route eligible HTML navigation requests through the Worker.
+2. Fetch the base HTML using the existing Cloudflare Static Assets binding.
+3. Apply the existing `workers/seoHtml.ts` rendering logic.
+4. Preserve the existing React application and client-side routing.
+5. Generate correct metadata for product, category, promotional, information and other applicable public pages.
+6. Generate valid canonical URLs, Open Graph metadata, robots directives and JSON-LD.
+7. Generate accurate `/sitemap.xml` and `/robots.txt`.
+8. Ensure nonexistent product, category, campaign and public routes return genuine HTTP 404 responses where appropriate.
+9. Keep private/admin/account/checkout routes out of public indexing.
+10. Prevent private responses from being publicly cached.
+11. Preserve cache isolation between public pages and private routes.
+12. Avoid injecting duplicate or malformed metadata.
+
+Additional fixes:
+
+- Resolve `/promo/:slug` to the specific campaign instead of displaying every campaign.
+- Ensure unknown campaign slugs return 404.
+- Make FAQ structured data reflect the actual approved FAQ content rather than unrelated hardcoded Q&A.
+- Do not generate fake product ratings, reviews, prices or availability.
+
+TESTS:
+
+Use automated tests and actual HTTP/crawler checks where deployment access exists.
+
+Verify:
+
+- Valid product URL returns 200.
+- Valid category URL returns 200.
+- Valid campaign URL returns the correct campaign.
+- Invalid campaign/product URL returns 404.
+- Correct dynamic title and description.
+- Canonical URL.
+- Open Graph title, description and image.
+- JSON-LD validity.
+- Private routes are noindex and not publicly cached.
+- Sitemap contains valid canonical public URLs only.
+- React hydration and client-side navigation still work.
+
+### B. PERFORMANCE, RESPONSIVENESS AND ACCESSIBILITY — FEATURES 52–53
+
+Inspect and improve:
+
+- Cloudflare asset delivery and cache rules.
+- Image optimization and responsive image loading.
+- Lazy loading and route code splitting.
+- Unnecessary asset duplication.
+- Core Web Vitals.
+- Mobile, tablet and desktop layouts.
+- Keyboard navigation.
+- Focus visibility.
+- Accessible forms, modals, dialogs and navigation.
+- Color contrast and ARIA semantics.
+- Bengali and English font rendering.
+- `prefers-reduced-motion`.
+
+Do not add heavy animation libraries or unnecessary dependencies.
+
+Run Lighthouse or an equivalent measurable audit where possible.
+
+Record actual LCP, INP, CLS and accessibility findings. Do not invent performance scores.
+
+### C. META BUSINESS AND TRACKING — FEATURES 54–59
+
+Implement and verify the code/configuration for:
+
+- Feature 54: Meta Business Portfolio integration readiness.
+- Feature 55: Facebook Page and Instagram Business connection readiness.
+- Feature 56: Meta Pixel.
+- Feature 57: Meta Conversions API.
+- Feature 58: Google Tag Manager.
+- Feature 59: Paid Stape Server-Side GTM integration.
+
+Inspect the existing `src/lib/metaTracking.ts`, `workers/metaCapi.ts`, tracking configuration UI and Worker routing before modifying them.
+
+Important audit finding:
+
+The existing Worker Meta CAPI implementation sends directly to Meta. The existing Stape configuration appears to rewrite GTM/GA4 transport URLs but does not prove that actual server-side Meta CAPI events pass through Stape.
+
+Do not misrepresent this as completed Stape integration.
+
+Implement the approved architecture from `FINAL-CONSTITUTION.md`:
+
+- Correct GTM web dataLayer integration.
+- Correct server-side event routing.
+- Stape relay/container routing where approved.
+- Event ID generation.
+- Browser/server deduplication.
+- Correct event payload mapping.
+- Consent and data minimization.
+- Secure token handling.
+- Event logging and failure handling.
+
+Do not remove a working direct Meta CAPI implementation unless the approved architecture explicitly requires replacing it.
+
+External requirements:
+
+- Meta Business Portfolio ownership/access.
+- Facebook Page and Instagram Business connection.
+- Pixel ID and CAPI access token.
+- GTM container access.
+- Paid Stape subscription and server-side container configuration.
+
+Never fabricate successful account linking or event delivery.
+
+### D. TIKTOK BUSINESS AND TRACKING — FEATURES 60–62
+
+Use this exact feature mapping:
+
+- Feature 60: TikTok Business / Ads integration.
+- Feature 61: TikTok Pixel.
+- Feature 62: TikTok Events API.
+
+Do not swap these feature numbers.
+
+Implement:
+
+- TikTok Pixel integration.
+- Server-side TikTok Events API dispatch.
+- Correct event identifiers and deduplication where supported.
+- Secure server-side credentials.
+- Event payload validation.
+- Failure logging and retry/idempotency controls.
+- Correct event mapping for relevant commerce journeys.
+
+Use official TikTok documentation and the currently supported API version. Do not invent endpoints, request formats, authentication or API capabilities.
+
+External requirements:
+
+- TikTok Business/Ads account.
+- Pixel ID.
+- Events API access token.
+- Required account permissions.
+
+### E. E-COMMERCE CONVERSION EVENTS — FEATURE 63
+
+Implement and verify the approved event map.
+
+At minimum inspect and correctly implement applicable events:
+
+- PageView.
+- ViewContent.
+- ViewCategory.
+- Search.
+- AddToCart.
+- RemoveFromCart.
+- InitiateCheckout.
+- AddPaymentInfo.
+- Purchase.
+- Contact.
+- Lead.
+- CompleteRegistration.
+
+Use correct product IDs, currency, value, transaction ID and event ID.
+
+Prevent duplicate Purchase events and never fire Purchase merely because a browser reaches a success page without verified payment/order state.
+
+Ensure client/server deduplication is consistent across supported platforms.
+
+### F. ADVERTISING REPORTING AND INSIGHTS — FEATURES 64–68
+
+Implement the approved reporting functionality in the existing admin dashboard.
+
+- Feature 64: Meta Ads Reporting Dashboard.
+- Feature 65: TikTok Ads Reporting Dashboard.
+- Feature 66: Top Performing Ads Insights.
+- Feature 67: Lead Campaign Reporting.
+- Feature 68: Follower/Audience Growth Reporting.
+
+Requirements:
+
+1. Use official Meta Marketing API / approved Insights APIs.
+2. Use official TikTok Marketing API / approved reporting APIs.
+3. Implement OAuth/token management securely where required.
+4. Respect permissions, account scopes, pagination, rate limits and API restrictions.
+5. Provide date-range filtering.
+6. Clearly distinguish ad spend, impressions, clicks, CTR, CPC, CPM, conversions, ROAS, leads and audience metrics.
+7. Show source platform and reporting timestamp.
+8. Show empty, unavailable, permission-denied and API-error states.
+9. Never fabricate metrics or fill unavailable data with mock values.
+10. Do not expose access tokens to frontend code.
+11. Do not request unnecessary permissions.
+12. Do not break existing internal order analytics.
+
+Where an account, API permission, subscription or credential is unavailable, implement only the safe code/configuration groundwork and clearly mark live verification as pending.
+
+Do not present a nonfunctional placeholder as a working reporting dashboard.
+
+### G. INITIAL CAMPAIGN SETUP — FEATURE 69
+
+Prepare the approved initial campaign configuration and tracking readiness.
+
+Do not:
+
+- Publish campaigns.
+- Activate advertisements.
+- Spend advertising budget.
+- Change billing.
+- Commit to campaign budgets.
+- Modify live advertising accounts.
+
+Any action that publishes or spends money requires explicit owner authorization.
+
+Prepare a documented checklist of owner-side actions and approvals.
+
+### PHASE 3 EXIT CRITERIA
+
+Phase 3 is complete only when:
+
+- Applicable SEO implementation is working in the actual Worker path.
+- Correct HTTP status handling is tested.
+- Sitemap, robots, canonical, JSON-LD and Open Graph are verified.
+- Tracking event implementation and deduplication tests pass.
+- Meta/TikTok code paths are implemented to the approved architecture.
+- Reporting modules use real supported API integration paths, not fabricated data.
+- Performance and accessibility findings are recorded.
+- External credentials and account-side actions are clearly listed.
+- Existing features remain functional.
+- Full tests, type checks and production build pass.
+- Documentation and feature matrix are updated.
+- Changes are committed and pushed.
+
+Do not start Phase 4 automatically.
+
+---
+
+# PHASE 4 — AI, SECURITY, BACKUP, MONITORING, FINAL QA AND HANDOVER
+
+## OBJECTIVE
+
+Implement and verify the remaining approved requirements corresponding to Features 70–74 and 77–88.
+
+This is the final production-readiness and handover phase.
+
+### A. AI CUSTOMER SUPPORT AND AUTOMATION — FEATURES 70–74
+
+Preserve the existing Gemini Agent A / Agent B architecture and current permission boundaries.
+
+Implement and verify:
+
+- Feature 70: AI Customer Support / Auto Reply.
+- Feature 71: AI Product Stock Availability Response.
+- Feature 72: Agent A Product Image Analysis.
+- Feature 73: Agent B Customer Support.
+- Feature 74: Human Support Escalation.
+
+Requirements:
+
+1. Agent A must analyze supplied product images and assist with product listing/SEO content where already approved.
+2. Agent A must use safe, validated, atomic backend operations for any approved catalog mutation.
+3. Fix the audit-identified non-atomic direct upsert/delete path in `workers/agentA.ts`; reuse the existing atomic product RPC/service where appropriate.
+4. Agent B must ground answers in approved product, stock, order and policy data.
+5. Stock answers must come from live backend inventory, not model guesses.
+6. Order lookup must require secure customer verification.
+7. Do not expose customer PII to unauthorized users.
+8. Do not invent price, discount, delivery time, policy, stock or order status.
+9. AI must not independently issue refunds, alter orders, adjust stock, publish content or change sensitive settings.
+10. Require appropriate human confirmation for privileged actions.
+11. Human escalation must preserve the relevant conversation context and customer inquiry.
+12. Add safe error handling, rate limiting, usage limits and monitoring.
+13. Verify live Gemini configuration only when credentials are available.
+
+IMPORTANT SCOPE EXCLUSION:
+
+- Feature 75 — AI Image Generation: EXCLUDED.
+- Feature 76 — AI Promotional Video Generation: EXCLUDED.
+
+Do not implement either feature.
+
+Do not claim the existing browser Canvas/MediaRecorder promotional reel is AI-generated video.
+
+Inspect existing UI and code for misleading AI-generation claims. Remove or correct misleading labels and incomplete controls without deleting unrelated useful functionality.
+
+### B. ADMIN AUTHENTICATION AND AUTHORIZATION — FEATURE 77
+
+Audit and harden existing authentication and role management.
+
+Preserve the approved roles and actual authorization model.
+
+Verify:
+
+- `super_admin`.
+- `manager`.
+- `editor`.
+- `viewer`.
+- Customer role separation.
+- Server-side JWT verification.
+- Database-backed role verification.
+- Admin API authorization.
+- Session expiry/revocation.
+- Sensitive action audit logs.
+- Last-super-admin protection.
+- Customer cannot access admin APIs.
+- Manager/editor/viewer cannot exceed assigned permissions.
+
+The designated manager account must not receive privileges through frontend-only checks.
+
+Do not create passwords or expose authentication secrets.
+
+Review the existing manager provisioning migration and hardcoded email dependency. Do not silently modify historical migrations or remove an intended account. Provide a secure provisioning method consistent with the constitution.
+
+### C. SUPABASE AND DATABASE SECURITY — FEATURES 78–79
+
+Verify actual Supabase integration.
+
+- Feature 78: Supabase database integration.
+- Feature 79: Database RLS / access control.
+
+Inspect all relevant migrations and database access paths.
+
+Verify:
+
+- Required tables and RPC functions.
+- RLS enabled on exposed tables.
+- Default-deny access where appropriate.
+- Customer-owned records remain isolated.
+- Admin access follows verified roles.
+- Service-role credentials stay server-side.
+- Storage policies restrict unauthorized uploads and reads.
+- Payment/order/inventory operations preserve atomicity.
+- Realtime subscriptions do not leak private data.
+
+Test actual RLS behavior using appropriate user roles and negative access cases.
+
+Do not assume that the existence of an RLS migration proves live RLS is enabled and correctly applied.
+
+### D. CLOUDFLARE TURNSTILE AND RATE LIMITING — FEATURES 80–81
+
+- Feature 80: Cloudflare Turnstile.
+- Feature 81: API Rate Limiting.
+
+Verify:
+
+- Correct Turnstile site key and server secret configuration.
+- Fail-closed behavior on protected endpoints.
+- Correct handling of missing/invalid tokens.
+- Correct native Cloudflare RATE_LIMITER binding.
+- Production binding configuration.
+- Authentication, checkout, contact, AI and other sensitive endpoint protection.
+- Correct HTTP status responses.
+- No accidental production 503 caused by missing bindings.
+- No bypass through preview or mock mode.
+
+Do not hardcode secrets.
+
+If live Cloudflare account access is unavailable, document the exact dashboard and CLI actions required from the owner.
+
+### E. PRODUCTION MOCK / DEMO LOCKDOWN — FEATURE 82
+
+This is a critical production security task.
+
+Inspect:
+
+- `src/lib/mockStore.ts`.
+- `workers/mockFallback.ts`.
+- `src/lib/mockAccess.ts`.
+- All `TODO: REMOVE BEFORE PRODUCTION` references.
+- Test-mode admin/customer access.
+- Preview environment configuration.
+- `VITE_ENABLE_MOCK_FALLBACK`.
+- `ENABLE_MOCK_FALLBACK`.
+- `VITE_ENVIRONMENT`.
+- `ENVIRONMENT`.
+
+Requirements:
+
+1. No production mock login or mock-admin-token bypass.
+2. No mock fallback on the production domain.
+3. No accidental mock mode enabled by preview configuration.
+4. No production bundle containing unnecessary mock/demo code.
+5. Remove mock modules only after verifying all references and test/build requirements.
+6. Keep test fixtures isolated to test environments.
+7. Production must fail safely when Supabase or required services are unavailable.
+8. Do not silently fall back to mock customer/order/payment data.
+
+Test:
+
+- Mock admin token must return 401.
+- Unauthenticated admin request must return 401.
+- Customer token attempting admin operation must return 403.
+- Missing Turnstile token must be rejected where required.
+- Rate-limit burst must return the configured rate-limit response.
+- Production environment must never activate mock fallback.
+
+### F. AUTOMATED DATABASE BACKUP — FEATURE 83
+
+Implement a reliable backup strategy consistent with the approved architecture and actual Supabase plan.
+
+Inspect the current Supabase subscription and existing backup instructions.
+
+Do not assume the Supabase free plan provides automated daily backups or PITR.
+
+Requirements:
+
+- Document backup frequency.
+- Define retention.
+- Protect backup credentials.
+- Encrypt backups.
+- Store backups outside the primary database failure domain where practical.
+- Ensure backup jobs do not expose customer data.
+- Provide success/failure logging and alerts.
+- Document recovery steps.
+
+Where a paid plan is required, identify the exact owner action and cost dependency instead of claiming it is active.
+
+### G. MEDIA BACKUP — FEATURE 84
+
+Audit the actual media storage provider.
+
+The current audit identifies Supabase Storage (`fuglu-media`) as the active storage implementation, while an older guide references Cloudflare R2.
+
+Resolve this documentation/configuration mismatch using the latest approved constitution.
+
+Do not assume an R2 integration exists.
+
+Implement a secure automated backup or replication strategy for the actual approved storage provider.
+
+Verify:
+
+- Media object integrity.
+- Object metadata.
+- Original object paths.
+- Public/private access rules.
+- Recovery of media URLs.
+- No accidental public exposure of private files.
+
+Do not change the active storage provider without approval.
+
+### H. BACKUP RESTORE TESTING — FEATURE 85
+
+Perform a real staging restore drill where credentials and infrastructure allow.
+
+Verify restored:
+
+- Products.
+- Product variants.
+- Inventory and stock.
+- Orders.
+- Order items and historical snapshots.
+- Customers and relevant records.
+- CMS settings.
+- Media references and asset availability.
+
+Never perform a destructive restore against production.
+
+Document:
+
+- Backup source.
+- Restore environment.
+- Restore procedure.
+- Validation results.
+- Data integrity findings.
+- Recovery limitations.
+
+If an actual restore cannot be executed, mark it NOT VERIFIED and provide the exact owner-side steps.
+
+### I. MONITORING AND ERROR ALERTS — FEATURE 86
+
+Implement operational monitoring for:
+
+- Worker 5xx errors.
+- Checkout failures.
+- Payment initiation failures.
+- SSLCommerz IPN/webhook failures.
+- Refund failures.
+- Email delivery failures.
+- SMS failures where enabled.
+- AI provider failures.
+- Tracking dispatch failures.
+- Backup job failures.
+- Database connection failures.
+- Uptime and critical endpoint health.
+
+Use the approved existing infrastructure.
+
+Do not introduce an expensive monitoring platform without approval.
+
+Provide alert routing, useful structured logs, error correlation IDs and operational documentation.
+
+Never log secrets, payment credentials, passwords or unnecessary customer PII.
+
+### J. FINAL PRODUCTION DEPLOYMENT TESTING — FEATURE 87
+
+Perform a complete final readiness audit.
+
+Test the critical customer journey:
+
+1. Open storefront.
+2. Browse categories.
+3. Search and filter products.
+4. Open product details.
+5. Select variants.
+6. Add/remove/update cart items.
+7. Validate stock.
+8. Apply an eligible promotion.
+9. Complete checkout.
+10. Verify order creation.
+11. Verify COD workflow.
+12. Verify online payment workflow where sandbox credentials exist.
+13. Verify payment callbacks and idempotency.
+14. Verify failure/cancellation stock release.
+15. Verify refund handling where supported.
+16. Verify customer order history.
+17. Verify admin order management.
+18. Verify inventory updates.
+19. Verify invoices and Bengali rendering.
+20. Verify contact and customer support escalation.
+21. Verify admin authorization.
+22. Verify SEO/crawler responses.
+23. Verify tracking events.
+24. Verify production mock lockdown.
+25. Verify backup and recovery evidence.
+
+Run regression tests across the existing working features.
+
+Also inspect:
+
+- Cloudflare Worker routing.
+- `wrangler.toml`.
+- Required Worker bindings.
+- Production environment variables.
+- Supabase migrations.
+- Database RLS.
+- Storage policies.
+- CORS.
+- Cache rules.
+- Error responses.
+- Domain/HTTPS configuration.
+- Build output.
+- GitHub deployment workflow.
+
+Never claim production deployment is successful merely because a local build passes.
+
+### K. ADMIN HANDOVER AND DOCUMENTATION — FEATURE 88
+
+Update and prepare:
+
+- README.
+- Architecture documentation.
+- `FINAL-CONSTITUTION.md`.
+- Environment variable reference without secret values.
+- Cloudflare deployment guide.
+- Supabase migration and configuration guide.
+- Payment gateway configuration guide.
+- Tracking event map.
+- Meta/TikTok account setup guide.
+- AI agent safety and configuration guide.
+- Admin user/role guide.
+- Backup and restore guide.
+- Monitoring and incident response guide.
+- Production go-live checklist.
+- Known limitations and pending owner actions.
+
+Documentation must describe the actual implementation, not planned or imaginary functionality.
+
+### L. REQUIRED MANUAL ACTIONS — DO NOT FORGET
+
+Preserve and include these owner actions in the final deployment checklist.
+
+**1. Supabase migration**
+
+The owner must execute this migration in Supabase SQL Editor:
+
+`supabase/migrations/012_payments_refunds_and_notifications.sql`
+
+Before execution:
+
+- Verify the file exists.
+- Inspect its contents.
+- Verify whether it has already been applied.
+- Check dependencies and migration order.
+- Avoid duplicate execution or destructive changes.
+
+Do not claim it has been applied unless actual database evidence confirms it.
+
+**2. Cloudflare Worker secrets**
+
+For each online gateway or SMS provider enabled in production, the owner must add the appropriate secrets using:
+
+`npx wrangler secret put SECRET_NAME`
+
+Relevant secret groups:
+
+- `SSLCZ_STORE_ID`
+- `SSLCZ_STORE_PASSWD`
+- `BKASH_*`
+- `NAGAD_*`
+- `SMS_*`
+
+Never request the owner to paste secret values into chat or commit them to GitHub.
+
+Do not add placeholder secrets.
+
+**3. DBBL Rocket**
+
+Keep DBBL Rocket in **Manual TrxID** mode until official bank merchant credentials are provisioned and the automated integration is independently verified.
+
+Do not falsely mark automated Rocket payment as live.
+
+**4. External account dependencies**
+
+Include all remaining owner actions for:
+
+- Google Search Console.
+- Meta Business Portfolio.
+- Facebook Page and Instagram Business.
+- Meta Pixel/CAPI access.
+- GTM container.
+- Paid Stape subscription and server-side container.
+- TikTok Business/Ads account.
+- TikTok Pixel and Events API credentials.
+- Payment gateway merchant credentials.
+- SMS provider credentials.
+- Transactional email domain verification.
+- Cloudflare bindings and production secrets.
+- Supabase backup plan or approved external backup provider.
+
+### PHASE 4 EXIT CRITERIA
+
+Phase 4 is complete only when:
+
+- AI Agents A and B meet their approved requirements.
+- AI safety and permission boundaries are enforced.
+- Admin authentication and authorization are verified.
+- Supabase and RLS checks are complete or explicitly marked pending live verification.
+- Turnstile and Rate Limiting are correctly configured or owner actions are documented.
+- Production mock/demo bypasses are eliminated.
+- Database/media backup strategy is implemented.
+- Restore evidence is documented.
+- Monitoring and alerts are implemented or their exact external dependencies are documented.
+- Final production tests are executed.
+- No critical security or data-integrity defect remains unresolved.
+- Handover documentation is accurate.
+- All feature statuses are updated with evidence.
+- Full tests, type checks and production build pass.
+- Changes are committed and pushed to GitHub.
+
+Do not declare the application production-ready if any critical blocker remains.
+
+---
+
+# FINAL CONSTITUTION UPDATE, COMMIT AND PUSH — MANDATORY AFTER PHASE 4
+
+After Phase 4 implementation and verification:
+
+1. Re-read the latest `FINAL-CONSTITUTION.md`.
+2. Incorporate only approved, evidence-based clarifications discovered during Phase 3 and Phase 4.
+3. Preserve all existing constitutional rules.
+4. Do not silently remove, weaken or rewrite any existing rule.
+5. Ensure the document explicitly states that `FINAL-CONSTITUTION.md` is the permanent source of truth for all future FUGLU development, AI Studio tasks, code changes, testing, security, deployment and maintenance.
+6. Add a mandatory conflict rule: whenever a future task conflicts with the constitution or approved architecture, stop the conflicting work, explain the exact conflict and request owner approval before proceeding.
+7. Ensure future agents must inspect and follow the constitution before modifying code.
+8. Ensure the updated constitution is included in the final Git commit and pushed to the connected GitHub repository.
+9. Update the README and development instructions to point to the constitution as the governing document.
+10. Verify the committed version matches the final local repository version.
+
+Do not create a second competing constitution.
+
+Do not claim the constitution was pushed unless the GitHub push is confirmed.
+
+# FINAL RESPONSE FORMAT
+
+After completing the authorized phase, return a concise factual report containing:
+
+1. Phase completed.
+2. Feature IDs implemented and verified.
+3. Feature IDs still pending and exact reason.
+4. Tests actually executed and their results.
+5. Production build result.
+6. Security and backup verification status.
+7. External credentials and owner actions still required.
+8. Files changed and cleanup performed.
+9. Constitution update status.
+10. Git commit hash and push status.
+11. Remaining critical blockers.
+12. Final production readiness verdict: READY / NOT READY / READY AFTER OWNER ACTIONS.
+
+Never use the word COMPLETE for a feature that is only coded, mock-tested, or waiting for live credentials.
+
+**EXECUTION CONTROL:** Execute only the phase prompt currently submitted. Do not automatically begin another phase. Do not ask broad planning questions. Stop only for a genuine owner decision, missing mandatory access, or a constitution/architecture conflict that cannot safely be resolved.

@@ -1,21 +1,26 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   Activity,
+  AlertTriangle,
   BarChart3,
   Bot,
   CreditCard,
   Download,
   Edit3,
+  ExternalLink,
   Eye,
+  Film,
   FolderPlus,
   History,
   LayoutDashboard,
   LogOut,
   Mail,
+  MessageSquare,
   Package,
   Plus,
   Printer,
   RotateCcw,
+  Save,
   SearchCheck,
   Settings,
   ShieldAlert,
@@ -30,6 +35,8 @@ import {
   formatBDT,
   getDescendantCategoryIds,
   getTotalProductStock,
+  isAllowedOrderStatusTransition,
+  isSafeMediaUrl,
   type AdminAccountRecord,
   type AdminOrderAnalyticsReport,
   type AdminRole,
@@ -49,6 +56,7 @@ import {
   type PromoCode,
   type PromoPage,
   type SiteCMSConfig,
+  type SmsLogRecord,
   type SupportTicket,
   type TrackingConfig,
 } from '../lib/commerce';
@@ -66,9 +74,11 @@ import {
   fetchAdminAccounts,
   fetchAdminAnalyticsReport,
   fetchAdminBootstrapData,
+  fetchAdminCustomerOrders,
   fetchAdminCustomersPage,
   fetchAdminEmailLogs,
   fetchAdminOrdersPage,
+  fetchAdminSmsLogs,
   fetchAdminTicketsPage,
   fetchAllAdminCustomersForExport,
   fetchAllAdminOrdersForExport,
@@ -81,6 +91,7 @@ import {
   saveProductInSupabase,
   savePromoCodeInSupabase,
   savePromoPageInSupabase,
+  updateAdminCustomerProfile,
   updateOrderStatusInSupabase,
   updateSupportTicketStatusInSupabase,
 } from '../lib/supabaseService';
@@ -92,7 +103,7 @@ import {
   setMockSessionRole,
   type AgentACommandPlan,
 } from '../lib/mockStore';
-import { uploadMediaToStorage } from '../lib/supabaseStorage';
+import { uploadMediaToStorage, uploadVideoToStorage } from '../lib/supabaseStorage';
 import { trackStoreEvent } from '../lib/metaTracking';
 import {
   buildCustomersCsv,
@@ -213,13 +224,28 @@ export function AdminPortal({
   const [ordersPage, setOrdersPage] = useState(1);
   const [ordersTotal, setOrdersTotal] = useState(0);
   const [ordersStatusFilter, setOrdersStatusFilter] = useState('all');
+  const [ordersPaymentFilter, setOrdersPaymentFilter] = useState('all');
   const [ordersSearch, setOrdersSearch] = useState('');
   const [customers, setCustomers] = useState<CustomerPublic[]>([]);
   const [customersPage, setCustomersPage] = useState(1);
   const [customersTotal, setCustomersTotal] = useState(0);
+  const [customersSearch, setCustomersSearch] = useState('');
+  const [editingCustomer, setEditingCustomer] = useState<CustomerPublic | null>(null);
+  const [customerEditForm, setCustomerEditForm] = useState({
+    name: '',
+    phone: '',
+    email: '',
+    defaultCity: 'Dhaka',
+    defaultAddress: '',
+  });
+  const [customerOrdersInspect, setCustomerOrdersInspect] = useState<Order[] | null>(null);
+  const [customerOpsBusy, setCustomerOpsBusy] = useState(false);
   const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
   const [ticketsPage, setTicketsPage] = useState(1);
   const [ticketsTotal, setTicketsTotal] = useState(0);
+  const [ticketsSearch, setTicketsSearch] = useState('');
+  const [ticketStatusFilter, setTicketStatusFilter] = useState('all');
+  const [ticketReplyDrafts, setTicketReplyDrafts] = useState<Record<string, string>>({});
   const [tracking, setTracking] = useState<TrackingConfig | null>(null);
   const [agentConfig, setAgentConfig] = useState<AgentPlatformConfig | null>(null);
   const [trafficSummary, setTrafficSummary] = useState<AnalyticsTrafficSummary>(EMPTY_TRAFFIC);
@@ -233,10 +259,13 @@ export function AdminPortal({
   const [exportingCustomers, setExportingCustomers] = useState(false);
   const [emailLogs, setEmailLogs] = useState<EmailLogRecord[]>([]);
   const [loadingEmailLogs, setLoadingEmailLogs] = useState(false);
+  const [smsLogs, setSmsLogs] = useState<SmsLogRecord[]>([]);
+  const [loadingSmsLogs, setLoadingSmsLogs] = useState(false);
 
   // Category create & inline edit
   const [newCatBn, setNewCatBn] = useState('');
   const [newCatEn, setNewCatEn] = useState('');
+  const [newCatSlug, setNewCatSlug] = useState('');
   const [newCatDescBn, setNewCatDescBn] = useState('');
   const [newCatDescEn, setNewCatDescEn] = useState('');
   const [newCatParentId, setNewCatParentId] = useState<string>('');
@@ -249,6 +278,7 @@ export function AdminPortal({
 
   // Multi-variant, multi-image & SEO Product editor
   const [editingProdId, setEditingProdId] = useState<string | null>(null);
+  const [prodSlug, setProdSlug] = useState('');
   const [prodTitleBn, setProdTitleBn] = useState('');
   const [prodTitleEn, setProdTitleEn] = useState('');
   const [prodSubBn, setProdSubBn] = useState('');
@@ -268,6 +298,8 @@ export function AdminPortal({
   const [prodImages, setProdImages] = useState<string[]>([
     '/src/assets/images/fuglu_dress_emerald_1796247328962.jpg',
   ]);
+  const [prodPromoVideoUrl, setProdPromoVideoUrl] = useState('');
+  const [uploadingVideo, setUploadingVideo] = useState(false);
   const [newImageUrlInput, setNewImageUrlInput] = useState('');
   const [prodVariants, setProdVariants] = useState<ProductVariant[]>([EMPTY_VARIANT()]);
   const [prodFeatured, setProdFeatured] = useState(true);
@@ -276,6 +308,7 @@ export function AdminPortal({
   // Promo Funnel create form
   const [newPromoTitleBn, setNewPromoTitleBn] = useState('');
   const [newPromoTitleEn, setNewPromoTitleEn] = useState('');
+  const [newPromoSlug, setNewPromoSlug] = useState('');
   const [newPromoProductId, setNewPromoProductId] = useState('');
   const [newPromoPrice, setNewPromoPrice] = useState(3900);
 
@@ -329,25 +362,35 @@ export function AdminPortal({
         roleRes,
         adminsRes,
         emailLogsRes,
+        smsLogsRes,
       ] = await Promise.all([
         fetchAdminBootstrapData(),
         fetchAdminOrdersPage({
           page: 1,
           limit: 20,
           status: ordersStatusFilter,
+          paymentVerification: ordersPaymentFilter,
           search: ordersSearch,
           authToken: token,
         }),
-        fetchAdminCustomersPage({ page: 1, limit: 20, authToken: token }),
-        fetchAdminTicketsPage({ page: 1, limit: 20, authToken: token }),
+        fetchAdminCustomersPage({ page: 1, limit: 20, search: customersSearch, authToken: token }),
+        fetchAdminTicketsPage({
+          page: 1,
+          limit: 20,
+          status: ticketStatusFilter,
+          search: ticketsSearch,
+          authToken: token,
+        }),
         fetchAdminAnalyticsReport({ fromIso: monthStartIso, toIso: todayEndIso, authToken: token }),
         fetchCurrentAdminRole(authUser.uid).catch(() => null),
         fetchAdminAccounts().catch(() => [] as AdminAccountRecord[]),
         fetchAdminEmailLogs(25).catch(() => [] as EmailLogRecord[]),
+        fetchAdminSmsLogs(25).catch(() => [] as SmsLogRecord[]),
       ]);
       setCurrentAdminRole(roleRes);
       setAdminAccounts(adminsRes);
       setEmailLogs(emailLogsRes);
+      setSmsLogs(smsLogsRes);
       setCms(bootstrap.cms);
       setCmsVersions(bootstrap.cmsVersions || []);
       setCategories(bootstrap.categories);
@@ -386,7 +429,12 @@ export function AdminPortal({
     }
   }
 
-  async function loadOrdersPage(nextPage: number, status = ordersStatusFilter, search = ordersSearch) {
+  async function loadOrdersPage(
+    nextPage: number,
+    status = ordersStatusFilter,
+    search = ordersSearch,
+    paymentVerification = ordersPaymentFilter
+  ) {
     if (!authUser || !isAdmin) return;
     try {
       const token = await authUser.getIdToken();
@@ -394,6 +442,7 @@ export function AdminPortal({
         page: nextPage,
         limit: 20,
         status,
+        paymentVerification,
         search,
         authToken: token,
       });
@@ -405,11 +454,16 @@ export function AdminPortal({
     }
   }
 
-  async function loadCustomersPage(nextPage: number) {
+  async function loadCustomersPage(nextPage: number, search = customersSearch) {
     if (!authUser || !isAdmin) return;
     try {
       const token = await authUser.getIdToken();
-      const res = await fetchAdminCustomersPage({ page: nextPage, limit: 20, authToken: token });
+      const res = await fetchAdminCustomersPage({
+        page: nextPage,
+        limit: 20,
+        search,
+        authToken: token,
+      });
       setCustomers(res.rows);
       setCustomersPage(res.page);
       setCustomersTotal(res.total);
@@ -418,11 +472,21 @@ export function AdminPortal({
     }
   }
 
-  async function loadTicketsPage(nextPage: number) {
+  async function loadTicketsPage(
+    nextPage: number,
+    status = ticketStatusFilter,
+    search = ticketsSearch
+  ) {
     if (!authUser || !isAdmin) return;
     try {
       const token = await authUser.getIdToken();
-      const res = await fetchAdminTicketsPage({ page: nextPage, limit: 20, authToken: token });
+      const res = await fetchAdminTicketsPage({
+        page: nextPage,
+        limit: 20,
+        status,
+        search,
+        authToken: token,
+      });
       setSupportTickets(res.rows);
       setTicketsPage(res.page);
       setTicketsTotal(res.total);
@@ -501,6 +565,26 @@ export function AdminPortal({
     }
   }
 
+  async function uploadVideoFile(
+    file: File,
+    onUploaded: (url: string) => void
+  ) {
+    setUploadingVideo(true);
+    try {
+      const url = await uploadVideoToStorage(file, 'products');
+      onUploaded(url);
+      showNotice(
+        lang === 'bn'
+          ? 'ভিডিও Supabase Storage-এ আপলোড হয়েছে।'
+          : 'Showcase video uploaded to Supabase Storage.'
+      );
+    } catch (err) {
+      setErrorMsg(parseError(err));
+    } finally {
+      setUploadingVideo(false);
+    }
+  }
+
   async function handleSaveCms(e: FormEvent) {
     e.preventDefault();
     if (!cms) return;
@@ -576,8 +660,12 @@ export function AdminPortal({
     if (!newCatBn.trim() || !newCatEn.trim()) return;
     try {
       const parentId = newCatParentId || null;
+      const resolvedSlug = (newCatSlug.trim() || newCatEn)
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/(^-|-$)/g, '');
       const created = await saveCategoryInSupabase({
-        slug: newCatEn.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+        slug: resolvedSlug || `category-${Date.now().toString().slice(-4)}`,
         parentId,
         level: computeCategoryLevel(parentId),
         nameBn: newCatBn,
@@ -592,6 +680,7 @@ export function AdminPortal({
       setCategories((prev) => [...prev, created].sort((a, b) => a.sortOrder - b.sortOrder));
       setNewCatBn('');
       setNewCatEn('');
+      setNewCatSlug('');
       setNewCatDescBn('');
       setNewCatDescEn('');
       setNewCatParentId('');
@@ -654,6 +743,7 @@ export function AdminPortal({
 
   function resetProductForm() {
     setEditingProdId(null);
+    setProdSlug('');
     setProdTitleBn('');
     setProdTitleEn('');
     setProdSubBn('');
@@ -670,6 +760,7 @@ export function AdminPortal({
     setProdComparePrice('');
     setProdSku(`FC-${Math.floor(100 + Math.random() * 900)}`);
     setProdImages(['/src/assets/images/fuglu_dress_emerald_1796247328962.jpg']);
+    setProdPromoVideoUrl('');
     setProdVariants([EMPTY_VARIANT()]);
     setProdFeatured(true);
     setProdIsActive(true);
@@ -677,6 +768,7 @@ export function AdminPortal({
 
   function startEditProduct(p: Product) {
     setEditingProdId(p.id);
+    setProdSlug(p.slug || '');
     setProdTitleBn(p.titleBn);
     setProdTitleEn(p.titleEn);
     setProdSubBn(p.subtitleBn);
@@ -698,6 +790,7 @@ export function AdminPortal({
         ? [...p.images]
         : ['/src/assets/images/fuglu_dress_emerald_1796247328962.jpg']
     );
+    setProdPromoVideoUrl(p.promoVideoUrl || '');
     setProdVariants(
       p.variants && p.variants.length > 0
         ? p.variants.map((v) => ({ ...v, priceDeltaBDT: v.priceDeltaBDT || 0 }))
@@ -713,6 +806,12 @@ export function AdminPortal({
     const validVariants = prodVariants.filter((v) => v.labelEn.trim() || v.labelBn.trim());
     if (validVariants.length === 0) {
       setErrorMsg('Product must have at least one variant.');
+      return;
+    }
+
+    const trimmedVideoUrl = prodPromoVideoUrl.trim();
+    if (trimmedVideoUrl && !isSafeMediaUrl(trimmedVideoUrl)) {
+      setErrorMsg('Showcase video URL must be a valid https:// URL or local /assets/ path.');
       return;
     }
 
@@ -734,10 +833,15 @@ export function AdminPortal({
       .filter(Boolean)
       .slice(0, 20);
 
+    const resolvedSlug = (prodSlug.trim() || prodTitleEn)
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/(^-|-$)/g, '');
+
     try {
       const saved = await saveProductInSupabase({
         id: editingProdId || undefined,
-        slug: prodTitleEn.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+        slug: resolvedSlug || `product-${Date.now().toString().slice(-4)}`,
         categoryId: prodCatId,
         subcategoryId: prodSubcategoryId || undefined,
         titleBn: prodTitleBn,
@@ -755,6 +859,7 @@ export function AdminPortal({
         priceBDT: Number(prodPrice),
         compareAtPriceBDT: prodComparePrice ? Number(prodComparePrice) : undefined,
         images: prodImages,
+        promoVideoUrl: trimmedVideoUrl || undefined,
         variants: validVariants.map((v) => ({
           ...v,
           stock: Math.max(0, Number(v.stock) || 0),
@@ -797,9 +902,13 @@ export function AdminPortal({
     e.preventDefault();
     if (!newPromoTitleBn.trim() || !newPromoTitleEn.trim() || !newPromoProductId) return;
     const prod = products.find((p) => p.id === newPromoProductId);
+    const resolvedSlug = (newPromoSlug.trim() || newPromoTitleEn)
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/(^-|-$)/g, '');
     try {
       const created = await savePromoPageInSupabase({
-        slug: newPromoTitleEn.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+        slug: resolvedSlug || `promo-${Date.now().toString().slice(-4)}`,
         titleBn: newPromoTitleBn,
         titleEn: newPromoTitleEn,
         eyebrowBn: 'বিশেষ প্রমোশনাল অফার',
@@ -818,6 +927,7 @@ export function AdminPortal({
       setPromoPages((prev) => [created, ...prev]);
       setNewPromoTitleBn('');
       setNewPromoTitleEn('');
+      setNewPromoSlug('');
       onStorefrontDataChanged();
       showNotice('Promo funnel created.');
     } catch (err) {
@@ -918,29 +1028,114 @@ export function AdminPortal({
     patch: { status?: OrderStatus; paymentVerificationStatus?: PaymentVerificationStatus }
   ) {
     try {
-      await updateOrderStatusInSupabase({
+      const result = await updateOrderStatusInSupabase({
         orderId: order.id,
         orderNumber: order.orderNumber,
         status: patch.status,
         paymentVerificationStatus: patch.paymentVerificationStatus,
       });
-      setOrders((prev) => prev.map((o) => (o.id === order.id ? { ...o, ...patch } : o)));
+      setOrders((prev) =>
+        prev.map((o) =>
+          o.id === order.id
+            ? {
+                ...o,
+                ...patch,
+                ...(result.stockRestored
+                  ? { stockRestoredAt: o.stockRestoredAt || new Date().toISOString() }
+                  : {}),
+              }
+            : o
+        )
+      );
       if (inspectOrder?.id === order.id) {
         setInspectOrder({ ...inspectOrder, ...patch });
       }
-      showNotice('Order status synced to Orders & Tracking.');
+      if (result.stockRestored) {
+        void loadDashboard();
+        onStorefrontDataChanged();
+      }
+      showNotice(
+        result.stockRestored
+          ? 'Order status synced & inventory stock restored.'
+          : 'Order status synced to Orders & Tracking.'
+      );
     } catch (err) {
       setErrorMsg(parseError(err));
     }
   }
 
-  async function handleTicketStatus(ticketId: string, status: SupportTicket['status']) {
+  async function handleTicketStatus(
+    ticketId: string,
+    status?: SupportTicket['status'],
+    agentReplySummary?: string
+  ) {
     try {
-      await updateSupportTicketStatusInSupabase(ticketId, status);
-      setSupportTickets((prev) => prev.map((t) => (t.id === ticketId ? { ...t, status } : t)));
-      showNotice('Support ticket status updated.');
+      await updateSupportTicketStatusInSupabase(ticketId, status, agentReplySummary);
+      setSupportTickets((prev) =>
+        prev.map((t) =>
+          t.id === ticketId
+            ? {
+                ...t,
+                ...(status ? { status } : {}),
+                ...(typeof agentReplySummary === 'string' ? { agentReplySummary } : {}),
+              }
+            : t
+        )
+      );
+      showNotice(
+        typeof agentReplySummary === 'string' && !status
+          ? 'Ticket note saved.'
+          : 'Support ticket updated.'
+      );
     } catch (err) {
       setErrorMsg(parseError(err));
+    }
+  }
+
+  async function handleOpenCustomerInspector(c: CustomerPublic) {
+    setEditingCustomer(c);
+    setCustomerEditForm({
+      name: c.name || '',
+      phone: c.phone || '',
+      email: c.email || '',
+      defaultCity: c.defaultCity || 'Dhaka',
+      defaultAddress: c.defaultAddress || '',
+    });
+    setCustomerOrdersInspect(null);
+    setCustomerOpsBusy(true);
+    try {
+      const custOrders = await fetchAdminCustomerOrders(c.uid || c.id);
+      setCustomerOrdersInspect(custOrders);
+    } catch (err) {
+      setErrorMsg(parseError(err));
+      setCustomerOrdersInspect([]);
+    } finally {
+      setCustomerOpsBusy(false);
+    }
+  }
+
+  async function handleSaveCustomerEdit(e: FormEvent) {
+    e.preventDefault();
+    if (!editingCustomer) return;
+    setCustomerOpsBusy(true);
+    setErrorMsg('');
+    try {
+      const updated = await updateAdminCustomerProfile(editingCustomer.uid || editingCustomer.id, {
+        name: customerEditForm.name,
+        phone: customerEditForm.phone,
+        email: customerEditForm.email,
+        defaultCity: customerEditForm.defaultCity,
+        defaultAddress: customerEditForm.defaultAddress,
+      });
+      setCustomers((prev) =>
+        prev.map((row) => (row.id === updated.id || row.uid === updated.uid ? updated : row))
+      );
+      setEditingCustomer(updated);
+      showNotice(`Customer profile updated for ${updated.name}.`);
+    } catch (err) {
+      setErrorMsg(parseError(err));
+    } finally {
+      setCustomerOpsBusy(false);
     }
   }
 
@@ -1222,11 +1417,12 @@ export function AdminPortal({
       };
       if (isLocalMockModeEnabled() && isMockUserObject(authUser)) {
         const lowerCat = (params.categoryHint || draft.category || '').toLowerCase();
-        const resolvedCatId = lowerCat.includes('shoe')
-          ? 'cat-shoes'
-          : lowerCat.includes('cosmetic')
-            ? 'cat-cosmetics'
-            : 'cat-unstitched';
+        const resolvedCatId =
+          lowerCat.includes('shoe') || lowerCat.includes('footwear')
+            ? 'cat-footwear'
+            : lowerCat.includes('cosmetic')
+              ? 'cat-cosmetics'
+              : 'cat-unstitched';
         await saveProductInSupabase({
           categoryId: resolvedCatId,
           slug: draft.titleEn.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, ''),
@@ -1358,10 +1554,27 @@ export function AdminPortal({
     }
   }
 
-  const lowStockCount = useMemo(
-    () => products.filter((p) => getTotalProductStock(p) <= 5).length,
-    [products]
-  );
+  const lowStockVariants = useMemo(() => {
+    const alerts: Array<{
+      product: Product;
+      variant: ProductVariant;
+      isOutOfStock: boolean;
+    }> = [];
+    for (const p of products) {
+      for (const v of p.variants || []) {
+        if ((v.stock ?? 0) <= 5) {
+          alerts.push({
+            product: p,
+            variant: v,
+            isOutOfStock: (v.stock ?? 0) <= 0,
+          });
+        }
+      }
+    }
+    return alerts.sort((a, b) => a.variant.stock - b.variant.stock);
+  }, [products]);
+
+  const lowStockCount = lowStockVariants.length;
 
   const openTicketsCount = useMemo(
     () => supportTickets.filter((t) => t.status !== 'resolved').length,
@@ -1781,6 +1994,33 @@ export function AdminPortal({
                     </div>
                   </div>
 
+                  {lowStockVariants.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('catalog')}
+                      className="w-full p-4 rounded-xl bg-amber-50 border border-amber-300/70 flex flex-wrap items-center justify-between gap-3 text-left hover:bg-amber-100/70 transition-colors"
+                    >
+                      <div className="flex items-center gap-3 text-amber-950">
+                        <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0" />
+                        <div className="text-xs sm:text-sm">
+                          <span className="font-semibold">
+                            {lang === 'bn'
+                              ? `স্টক সতর্কতা: ${lowStockVariants.length}টি ভ্যারিয়েন্টের স্টক কম বা শেষ!`
+                              : `Inventory Alert: ${lowStockVariants.length} variant${lowStockVariants.length === 1 ? '' : 's'} at or below 5 units`}
+                          </span>
+                          <span className="block text-[11px] text-amber-800">
+                            {lang === 'bn'
+                              ? 'রিস্টক করতে ক্যাটালগ ও ইনভেন্টরি ট্যাবে যান।'
+                              : 'Click to jump directly to Inventory Alerts in Categories & Products.'}
+                          </span>
+                        </div>
+                      </div>
+                      <span className="atelier-btn-secondary px-3 py-1.5 text-xs shrink-0">
+                        {lang === 'bn' ? 'রিস্টক করুন' : 'Review & Restock'}
+                      </span>
+                    </button>
+                  )}
+
                   <div className="space-y-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <h2 className="font-display text-2xl font-semibold text-[#11110F]">
@@ -1799,7 +2039,7 @@ export function AdminPortal({
                           onChange={(e) => {
                             const nextStatus = e.target.value;
                             setOrdersStatusFilter(nextStatus);
-                            void loadOrdersPage(1, nextStatus, ordersSearch);
+                            void loadOrdersPage(1, nextStatus, ordersSearch, ordersPaymentFilter);
                           }}
                           className="atelier-input text-xs py-1.5 px-2.5 w-auto"
                         >
@@ -1810,9 +2050,29 @@ export function AdminPortal({
                           <option value="delivered">Delivered</option>
                           <option value="cancelled">Cancelled</option>
                         </select>
+                        <select
+                          aria-label="Filter orders by payment verification"
+                          value={ordersPaymentFilter}
+                          onChange={(e) => {
+                            const nextPv = e.target.value;
+                            setOrdersPaymentFilter(nextPv);
+                            void loadOrdersPage(1, ordersStatusFilter, ordersSearch, nextPv);
+                          }}
+                          className="atelier-input text-xs py-1.5 px-2.5 w-auto"
+                        >
+                          <option value="all">All Payment States</option>
+                          <option value="verified">Verified Paid</option>
+                          <option value="awaiting_gateway">Awaiting Gateway</option>
+                          <option value="manual_unverified">Manual Unverified</option>
+                          <option value="pending_cod">Pending COD</option>
+                          <option value="failed">Payment Failed</option>
+                          <option value="refunded">Refunded</option>
+                        </select>
                         <button
                           type="button"
-                          onClick={() => void loadOrdersPage(1, ordersStatusFilter, ordersSearch)}
+                          onClick={() =>
+                            void loadOrdersPage(1, ordersStatusFilter, ordersSearch, ordersPaymentFilter)
+                          }
                           className="atelier-btn-secondary px-3 py-1.5 text-xs"
                         >
                           Search
@@ -1907,11 +2167,23 @@ export function AdminPortal({
                                   }
                                   className="atelier-input text-xs py-1.5 px-2.5 w-auto"
                                 >
-                                  <option value="pending">Pending</option>
-                                  <option value="confirmed">Confirmed</option>
-                                  <option value="shipped">Shipped</option>
-                                  <option value="delivered">Delivered</option>
-                                  <option value="cancelled">Cancelled</option>
+                                  {(['pending', 'confirmed', 'shipped', 'delivered', 'cancelled'] as const).map(
+                                    (candidate) => {
+                                      const allowed = isAllowedOrderStatusTransition(ord.status, candidate);
+                                      const labels: Record<OrderStatus, string> = {
+                                        pending: 'Pending',
+                                        confirmed: 'Confirmed',
+                                        shipped: 'Shipped',
+                                        delivered: 'Delivered',
+                                        cancelled: 'Cancelled',
+                                      };
+                                      return (
+                                        <option key={candidate} value={candidate} disabled={!allowed}>
+                                          {labels[candidate]}
+                                        </option>
+                                      );
+                                    }
+                                  )}
                                 </select>
                               </td>
                               <td className="px-4 py-3.5 text-right">
@@ -1969,6 +2241,7 @@ export function AdminPortal({
                             onClick={() =>
                               void downloadOrderInvoicePdf({
                                 orderNumber: inspectOrder.orderNumber,
+                                lang,
                                 mockOrder: inspectOrder,
                                 isAdmin: true,
                               }).catch((err) => setErrorMsg(parseError(err)))
@@ -1976,21 +2249,21 @@ export function AdminPortal({
                             className="atelier-btn-secondary px-3.5 py-1.5 text-xs inline-flex items-center gap-1.5"
                           >
                             <Download className="w-3.5 h-3.5 text-[#8F6E2C]" />
-                            <span>Download PDF</span>
+                            <span>{lang === 'bn' ? 'PDF ইনভয়েস' : 'Download PDF'}</span>
                           </button>
                           <button
                             type="button"
                             onClick={() => window.print()}
                             className="atelier-btn-primary px-3.5 py-1.5 text-xs"
                           >
-                            Print
+                            {lang === 'bn' ? 'প্রিন্ট' : 'Print'}
                           </button>
                           <button
                             type="button"
                             onClick={() => setInspectOrder(null)}
                             className="atelier-btn-secondary px-3.5 py-1.5 text-xs"
                           >
-                            Close
+                            {lang === 'bn' ? 'বন্ধ করুন' : 'Close'}
                           </button>
                         </div>
                       </div>
@@ -2003,7 +2276,8 @@ export function AdminPortal({
                         {inspectOrder.items.map((it, i) => (
                           <div key={i} className="py-2.5 flex justify-between">
                             <span className="text-[#11110F]">
-                              {it.titleEn} ({it.variantLabel}) × {it.quantity}
+                              {lang === 'bn' ? it.titleBn || it.titleEn : it.titleEn} ({it.variantLabel}) ×{' '}
+                              {it.quantity}
                             </span>
                             <span className="font-mono-num text-[#11110F]">
                               {formatBDT(it.unitPriceBDT * it.quantity, lang)}
@@ -2032,7 +2306,20 @@ export function AdminPortal({
                         <h3 className="font-display text-xl font-semibold text-[#11110F]">
                           Customer Profiles ({customersTotal})
                         </h3>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            value={customersSearch}
+                            onChange={(e) => setCustomersSearch(e.target.value)}
+                            placeholder="Search name / phone / email"
+                            className="atelier-input text-xs py-1 px-2.5 w-44"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void loadCustomersPage(1, customersSearch)}
+                            className="atelier-btn-secondary px-2.5 py-1 text-[11px]"
+                          >
+                            Find
+                          </button>
                           <button
                             type="button"
                             disabled={exportingCustomers}
@@ -2040,48 +2327,168 @@ export function AdminPortal({
                             className="atelier-btn-secondary px-2.5 py-1 text-[11px] inline-flex items-center gap-1 disabled:opacity-50"
                           >
                             <Download className="w-3 h-3 text-[#8F6E2C]" />
-                            <span>{exportingCustomers ? 'Exporting...' : 'Export CSV'}</span>
+                            <span>{exportingCustomers ? 'Exporting...' : 'CSV'}</span>
                           </button>
                           {customersTotal > 20 && (
                             <div className="flex items-center gap-1.5 text-xs">
-                            <button
-                              type="button"
-                              disabled={customersPage <= 1}
-                              onClick={() => void loadCustomersPage(customersPage - 1)}
-                              className="atelier-btn-secondary px-2.5 py-1 text-[11px] disabled:opacity-40"
-                            >
-                              Prev
-                            </button>
-                            <span className="font-mono-num text-[11px] text-[#5A5750]">
-                              {customersPage}/{Math.max(1, Math.ceil(customersTotal / 20))}
+                              <button
+                                type="button"
+                                disabled={customersPage <= 1}
+                                onClick={() => void loadCustomersPage(customersPage - 1)}
+                                className="atelier-btn-secondary px-2.5 py-1 text-[11px] disabled:opacity-40"
+                              >
+                                Prev
+                              </button>
+                              <span className="font-mono-num text-[11px] text-[#5A5750]">
+                                {customersPage}/{Math.max(1, Math.ceil(customersTotal / 20))}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={customersPage * 20 >= customersTotal}
+                                onClick={() => void loadCustomersPage(customersPage + 1)}
+                                className="atelier-btn-secondary px-2.5 py-1 text-[11px] disabled:opacity-40"
+                              >
+                                Next
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {editingCustomer && (
+                        <div className="p-4 rounded-xl bg-[#F3EEE3] border border-[#C8A45D]/50 space-y-3 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-[#11110F]">
+                              Inspect & Edit Customer: {editingCustomer.name}
                             </span>
                             <button
                               type="button"
-                              disabled={customersPage * 20 >= customersTotal}
-                              onClick={() => void loadCustomersPage(customersPage + 1)}
-                              className="atelier-btn-secondary px-2.5 py-1 text-[11px] disabled:opacity-40"
+                              onClick={() => {
+                                setEditingCustomer(null);
+                                setCustomerOrdersInspect(null);
+                              }}
+                              className="text-[#5A5750] hover:text-[#11110F] underline"
                             >
-                              Next
+                              Close
                             </button>
                           </div>
-                        )}
+                          <form onSubmit={handleSaveCustomerEdit} className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <input
+                              required
+                              value={customerEditForm.name}
+                              onChange={(e) =>
+                                setCustomerEditForm((prev) => ({ ...prev, name: e.target.value }))
+                              }
+                              placeholder="Full name"
+                              className="atelier-input text-xs py-1.5"
+                            />
+                            <input
+                              value={customerEditForm.phone}
+                              onChange={(e) =>
+                                setCustomerEditForm((prev) => ({ ...prev, phone: e.target.value }))
+                              }
+                              placeholder="Phone"
+                              className="atelier-input text-xs py-1.5 font-mono-num"
+                            />
+                            <input
+                              type="email"
+                              value={customerEditForm.email}
+                              onChange={(e) =>
+                                setCustomerEditForm((prev) => ({ ...prev, email: e.target.value }))
+                              }
+                              placeholder="Email"
+                              className="atelier-input text-xs py-1.5"
+                            />
+                            <input
+                              value={customerEditForm.defaultCity}
+                              onChange={(e) =>
+                                setCustomerEditForm((prev) => ({
+                                  ...prev,
+                                  defaultCity: e.target.value,
+                                }))
+                              }
+                              placeholder="City"
+                              className="atelier-input text-xs py-1.5"
+                            />
+                            <input
+                              value={customerEditForm.defaultAddress}
+                              onChange={(e) =>
+                                setCustomerEditForm((prev) => ({
+                                  ...prev,
+                                  defaultAddress: e.target.value,
+                                }))
+                              }
+                              placeholder="Delivery Address"
+                              className="atelier-input text-xs py-1.5 sm:col-span-2"
+                            />
+                            <div className="sm:col-span-2 flex justify-end">
+                              <button
+                                type="submit"
+                                disabled={customerOpsBusy}
+                                className="atelier-btn-primary px-3.5 py-1.5 text-[11px] inline-flex items-center gap-1 disabled:opacity-50"
+                              >
+                                <Save className="w-3 h-3" />
+                                <span>{customerOpsBusy ? 'Saving...' : 'Save Customer'}</span>
+                              </button>
+                            </div>
+                          </form>
+                          <div className="pt-2 border-t border-[#11110F]/10 space-y-1.5">
+                            <div className="text-[11px] font-semibold uppercase tracking-wider text-[#5A5750]">
+                              Recent Customer Orders ({customerOrdersInspect?.length ?? 0})
+                            </div>
+                            {customerOpsBusy && !customerOrdersInspect ? (
+                              <p className="text-[#5A5750]">Loading customer orders...</p>
+                            ) : !customerOrdersInspect || customerOrdersInspect.length === 0 ? (
+                              <p className="text-[#5A5750]">No orders matched to this customer yet.</p>
+                            ) : (
+                              <div className="space-y-1 max-h-32 overflow-y-auto">
+                                {customerOrdersInspect.map((co) => (
+                                  <div
+                                    key={co.id}
+                                    className="flex items-center justify-between gap-2 py-1 border-b border-[#11110F]/5"
+                                  >
+                                    <span className="font-mono-num text-[#8F6E2C] font-semibold">
+                                      {co.orderNumber}
+                                    </span>
+                                    <span className="text-[#5A5750]">
+                                      {co.status} · {co.paymentVerificationStatus || 'pending_cod'}
+                                    </span>
+                                    <span className="font-mono-num text-[#11110F]">
+                                      {formatBDT(co.totalBDT, lang)}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
                         </div>
-                      </div>
+                      )}
+
                       {customers.length === 0 ? (
                         <p className="text-xs text-[#5A5750]">
-                          No signed-in customer profiles recorded yet.
+                          No signed-in customer profiles found.
                         </p>
                       ) : (
                         <div className="divide-y divide-[#11110F]/10 text-xs max-h-72 overflow-y-auto pr-1">
                           {customers.map((c) => (
-                            <div key={c.id} className="py-3 flex justify-between gap-3">
-                              <div>
-                                <div className="text-[#11110F] font-medium">{c.name}</div>
-                                <div className="text-[#5A5750]">{c.email}</div>
+                            <div key={c.id} className="py-3 flex items-center justify-between gap-3">
+                              <div className="min-w-0">
+                                <div className="text-[#11110F] font-medium truncate">{c.name}</div>
+                                <div className="text-[#5A5750] truncate">{c.email}</div>
                               </div>
-                              <div className="text-right font-mono-num text-[#5A5750]">
-                                <div>{c.phone || '—'}</div>
-                                <div>{c.defaultCity || '—'}</div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <div className="text-right font-mono-num text-[#5A5750]">
+                                  <div>{c.phone || '—'}</div>
+                                  <div>{c.defaultCity || '—'}</div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleOpenCustomerInspector(c)}
+                                  className="atelier-btn-secondary px-2 py-1 text-[11px] inline-flex items-center gap-1"
+                                >
+                                  <Edit3 className="w-3 h-3 text-[#8F6E2C]" />
+                                  <span>Manage</span>
+                                </button>
                               </div>
                             </div>
                           ))}
@@ -2090,132 +2497,245 @@ export function AdminPortal({
                     </div>
 
                     <div className="atelier-panel p-6 space-y-4">
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <h3 className="font-display text-xl font-semibold text-[#11110F]">
                           Support Tickets & Inquiries ({ticketsTotal})
                         </h3>
-                        {ticketsTotal > 20 && (
-                          <div className="flex items-center gap-1.5 text-xs">
-                            <button
-                              type="button"
-                              disabled={ticketsPage <= 1}
-                              onClick={() => void loadTicketsPage(ticketsPage - 1)}
-                              className="atelier-btn-secondary px-2.5 py-1 text-[11px] disabled:opacity-40"
-                            >
-                              Prev
-                            </button>
-                            <span className="font-mono-num text-[11px] text-[#5A5750]">
-                              {ticketsPage}/{Math.max(1, Math.ceil(ticketsTotal / 20))}
-                            </span>
-                            <button
-                              type="button"
-                              disabled={ticketsPage * 20 >= ticketsTotal}
-                              onClick={() => void loadTicketsPage(ticketsPage + 1)}
-                              className="atelier-btn-secondary px-2.5 py-1 text-[11px] disabled:opacity-40"
-                            >
-                              Next
-                            </button>
-                          </div>
-                        )}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <input
+                            value={ticketsSearch}
+                            onChange={(e) => setTicketsSearch(e.target.value)}
+                            placeholder="Search contact / order #..."
+                            className="atelier-input text-xs py-1 px-2.5 w-40"
+                          />
+                          <select
+                            aria-label="Filter tickets by status"
+                            value={ticketStatusFilter}
+                            onChange={(e) => {
+                              const nextSt = e.target.value;
+                              setTicketStatusFilter(nextSt);
+                              void loadTicketsPage(1, nextSt, ticketsSearch);
+                            }}
+                            className="atelier-input text-[11px] py-1 px-2 w-auto"
+                          >
+                            <option value="all">All</option>
+                            <option value="open">Open</option>
+                            <option value="in_progress">In Progress</option>
+                            <option value="resolved">Resolved</option>
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void loadTicketsPage(1, ticketStatusFilter, ticketsSearch)
+                            }
+                            className="atelier-btn-secondary px-2.5 py-1 text-[11px]"
+                          >
+                            Find
+                          </button>
+                          {ticketsTotal > 20 && (
+                            <div className="flex items-center gap-1.5 text-xs">
+                              <button
+                                type="button"
+                                disabled={ticketsPage <= 1}
+                                onClick={() => void loadTicketsPage(ticketsPage - 1)}
+                                className="atelier-btn-secondary px-2.5 py-1 text-[11px] disabled:opacity-40"
+                              >
+                                Prev
+                              </button>
+                              <span className="font-mono-num text-[11px] text-[#5A5750]">
+                                {ticketsPage}/{Math.max(1, Math.ceil(ticketsTotal / 20))}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={ticketsPage * 20 >= ticketsTotal}
+                                onClick={() => void loadTicketsPage(ticketsPage + 1)}
+                                className="atelier-btn-secondary px-2.5 py-1 text-[11px] disabled:opacity-40"
+                              >
+                                Next
+                              </button>
+                            </div>
+                          )}
+                        </div>
                       </div>
                       {supportTickets.length === 0 ? (
                         <p className="text-xs text-[#5A5750]">
                           Messages from the Contact form and Agent B escalations appear here.
                         </p>
                       ) : (
-                        <div className="divide-y divide-[#11110F]/10 text-xs max-h-72 overflow-y-auto pr-1">
-                          {supportTickets.map((tkt) => (
-                            <div key={tkt.id} className="py-3 space-y-1.5">
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-[#11110F] font-medium">
-                                  {tkt.customerName}{' '}
-                                  <span className="text-[#8F6E2C] font-mono-num">
-                                    ({tkt.source} · {tkt.customerContact || '—'})
+                        <div className="divide-y divide-[#11110F]/10 text-xs max-h-80 overflow-y-auto pr-1">
+                          {supportTickets.map((tkt) => {
+                            const draftSummary =
+                              ticketReplyDrafts[tkt.id] !== undefined
+                                ? ticketReplyDrafts[tkt.id]
+                                : tkt.agentReplySummary || '';
+                            return (
+                              <div key={tkt.id} className="py-3 space-y-2">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[#11110F] font-medium">
+                                    {tkt.customerName}{' '}
+                                    <span className="text-[#8F6E2C] font-mono-num">
+                                      ({tkt.source} · {tkt.customerContact || '—'}
+                                      {tkt.orderNumber ? ` · ${tkt.orderNumber}` : ''})
+                                    </span>
                                   </span>
-                                </span>
-                                <select
-                                  aria-label={`Ticket status for ${tkt.id}`}
-                                  value={tkt.status}
-                                  onChange={(e) =>
-                                    void handleTicketStatus(
-                                      tkt.id,
-                                      e.target.value as SupportTicket['status']
-                                    )
-                                  }
-                                  className="atelier-input text-[11px] py-1 px-2 w-auto"
-                                >
-                                  <option value="open">Open</option>
-                                  <option value="in_progress">In Progress</option>
-                                  <option value="resolved">Resolved</option>
-                                </select>
+                                  <select
+                                    aria-label={`Ticket status for ${tkt.id}`}
+                                    value={tkt.status}
+                                    onChange={(e) =>
+                                      void handleTicketStatus(
+                                        tkt.id,
+                                        e.target.value as SupportTicket['status']
+                                      )
+                                    }
+                                    className="atelier-input text-[11px] py-1 px-2 w-auto"
+                                  >
+                                    <option value="open">Open</option>
+                                    <option value="in_progress">In Progress</option>
+                                    <option value="resolved">Resolved</option>
+                                  </select>
+                                </div>
+                                <p className="text-[#5A5750] leading-relaxed">{tkt.question}</p>
+                                <div className="flex gap-2 items-center">
+                                  <input
+                                    value={draftSummary}
+                                    onChange={(e) =>
+                                      setTicketReplyDrafts((prev) => ({
+                                        ...prev,
+                                        [tkt.id]: e.target.value,
+                                      }))
+                                    }
+                                    placeholder="Resolution note or reply summary..."
+                                    className="atelier-input text-[11px] py-1 px-2 flex-1"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleTicketStatus(tkt.id, undefined, draftSummary)
+                                    }
+                                    className="atelier-btn-secondary px-2.5 py-1 text-[11px] shrink-0"
+                                  >
+                                    Save Note
+                                  </button>
+                                </div>
                               </div>
-                              <p className="text-[#5A5750] leading-relaxed">{tkt.question}</p>
-                              {tkt.agentReplySummary && (
-                                <p className="text-[11px] text-[#8F6E2C] italic">
-                                  Summary: {tkt.agentReplySummary}
-                                </p>
-                              )}
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
                     </div>
                   </div>
 
-                  {/* Transactional Email Delivery Logs */}
-                  <div className="atelier-panel p-6 space-y-4">
-                    <div className="flex items-center justify-between gap-2">
-                      <h3 className="font-display text-xl font-semibold text-[#11110F] flex items-center gap-2">
-                        <Mail className="w-4 h-4 text-[#8F6E2C]" />
-                        <span>Transactional Email Logs ({emailLogs.length})</span>
-                      </h3>
-                      <button
-                        type="button"
-                        disabled={loadingEmailLogs}
-                        onClick={() => {
-                          setLoadingEmailLogs(true);
-                          void fetchAdminEmailLogs(25)
-                            .then((logs) => setEmailLogs(logs))
-                            .catch((err) => setErrorMsg(parseError(err)))
-                            .finally(() => setLoadingEmailLogs(false));
-                        }}
-                        className="atelier-btn-secondary px-3 py-1.5 text-xs disabled:opacity-50"
-                      >
-                        {loadingEmailLogs ? 'Refreshing...' : 'Refresh Logs'}
-                      </button>
-                    </div>
-                    {emailLogs.length === 0 ? (
-                      <p className="text-xs text-[#5A5750]">
-                        No transactional emails recorded yet. Configure RESEND_API_KEY or POSTMARK_SERVER_TOKEN to send order confirmation emails.
-                      </p>
-                    ) : (
-                      <div className="divide-y divide-[#11110F]/10 text-xs max-h-64 overflow-y-auto pr-1">
-                        {emailLogs.map((log) => (
-                          <div key={log.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
-                            <div className="space-y-0.5 min-w-0">
-                              <div className="font-medium text-[#11110F] truncate">
-                                {log.template} · {log.recipient}
-                              </div>
-                              <div className="text-[11px] text-[#5A5750] truncate">
-                                Order: {log.orderNumber || '—'} · Provider: {log.provider}
-                                {log.lastError ? ` · ${log.lastError}` : ''}
-                              </div>
-                            </div>
-                            <span
-                              className={`px-2 py-0.5 rounded font-mono-num text-[10px] uppercase font-semibold ${
-                                log.status === 'sent'
-                                  ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                                  : log.status === 'failed'
-                                    ? 'bg-red-50 text-red-700 border border-red-200'
-                                    : 'bg-amber-50 text-amber-800 border border-amber-200'
-                              }`}
-                            >
-                              {log.status}
-                            </span>
-                          </div>
-                        ))}
+                  {/* Transactional Email & SMS Delivery Logs */}
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                    <div className="atelier-panel p-6 space-y-4">
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="font-display text-xl font-semibold text-[#11110F] flex items-center gap-2">
+                          <Mail className="w-4 h-4 text-[#8F6E2C]" />
+                          <span>Transactional Email Logs ({emailLogs.length})</span>
+                        </h3>
+                        <button
+                          type="button"
+                          disabled={loadingEmailLogs}
+                          onClick={() => {
+                            setLoadingEmailLogs(true);
+                            void fetchAdminEmailLogs(25)
+                              .then((logs) => setEmailLogs(logs))
+                              .catch((err) => setErrorMsg(parseError(err)))
+                              .finally(() => setLoadingEmailLogs(false));
+                          }}
+                          className="atelier-btn-secondary px-3 py-1.5 text-xs disabled:opacity-50"
+                        >
+                          {loadingEmailLogs ? 'Refreshing...' : 'Refresh'}
+                        </button>
                       </div>
-                    )}
+                      {emailLogs.length === 0 ? (
+                        <p className="text-xs text-[#5A5750]">
+                          No transactional emails recorded yet. Configure RESEND_API_KEY or POSTMARK_SERVER_TOKEN to send order confirmation emails.
+                        </p>
+                      ) : (
+                        <div className="divide-y divide-[#11110F]/10 text-xs max-h-64 overflow-y-auto pr-1">
+                          {emailLogs.map((log) => (
+                            <div key={log.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
+                              <div className="space-y-0.5 min-w-0">
+                                <div className="font-medium text-[#11110F] truncate">
+                                  {log.template} · {log.recipient}
+                                </div>
+                                <div className="text-[11px] text-[#5A5750] truncate">
+                                  Order: {log.orderNumber || '—'} · Provider: {log.provider}
+                                  {log.lastError ? ` · ${log.lastError}` : ''}
+                                </div>
+                              </div>
+                              <span
+                                className={`px-2 py-0.5 rounded font-mono-num text-[10px] uppercase font-semibold ${
+                                  log.status === 'sent'
+                                    ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                    : log.status === 'failed'
+                                      ? 'bg-red-50 text-red-700 border border-red-200'
+                                      : 'bg-amber-50 text-amber-800 border border-amber-200'
+                                }`}
+                              >
+                                {log.status}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="atelier-panel p-6 space-y-4">
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="font-display text-xl font-semibold text-[#11110F] flex items-center gap-2">
+                          <MessageSquare className="w-4 h-4 text-[#8F6E2C]" />
+                          <span>Transactional SMS Logs ({smsLogs.length})</span>
+                        </h3>
+                        <button
+                          type="button"
+                          disabled={loadingSmsLogs}
+                          onClick={() => {
+                            setLoadingSmsLogs(true);
+                            void fetchAdminSmsLogs(25)
+                              .then((logs) => setSmsLogs(logs))
+                              .catch((err) => setErrorMsg(parseError(err)))
+                              .finally(() => setLoadingSmsLogs(false));
+                          }}
+                          className="atelier-btn-secondary px-3 py-1.5 text-xs disabled:opacity-50"
+                        >
+                          {loadingSmsLogs ? 'Refreshing...' : 'Refresh'}
+                        </button>
+                      </div>
+                      {smsLogs.length === 0 ? (
+                        <p className="text-xs text-[#5A5750]">
+                          No transactional SMS recorded yet. Configure SMS_PROVIDER and gateway secrets in Cloudflare Workers to dispatch Bangladesh SMS alerts.
+                        </p>
+                      ) : (
+                        <div className="divide-y divide-[#11110F]/10 text-xs max-h-64 overflow-y-auto pr-1">
+                          {smsLogs.map((log) => (
+                            <div key={log.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
+                              <div className="space-y-0.5 min-w-0">
+                                <div className="font-medium text-[#11110F] truncate font-mono-num">
+                                  {log.template} · {log.recipientPhone}
+                                </div>
+                                <div className="text-[11px] text-[#5A5750] truncate">
+                                  Order: {log.orderNumber || '—'} · Provider: {log.provider}
+                                  {log.lastError ? ` · ${log.lastError}` : ''}
+                                </div>
+                              </div>
+                              <span
+                                className={`px-2 py-0.5 rounded font-mono-num text-[10px] uppercase font-semibold ${
+                                  log.status === 'sent'
+                                    ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                    : log.status === 'failed'
+                                      ? 'bg-red-50 text-red-700 border border-red-200'
+                                      : 'bg-amber-50 text-amber-800 border border-amber-200'
+                                }`}
+                              >
+                                {log.status}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
               )}
@@ -3075,6 +3595,51 @@ export function AdminPortal({
               {/* TAB 4: HIERARCHICAL CATEGORIES & MULTI-VARIANT PRODUCTS */}
               {activeTab === 'catalog' && (
                 <div className="space-y-10">
+                  {lowStockVariants.length > 0 && (
+                    <div className="atelier-panel border-amber-300 bg-amber-50/70 p-5 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 pb-2.5">
+                        <h2 className="font-display text-lg font-semibold text-amber-950 flex items-center gap-2">
+                          <AlertTriangle className="w-4 h-4 text-amber-700" />
+                          <span>
+                            Inventory Alerts — Low &amp; Out-of-Stock Variants ({lowStockVariants.length})
+                          </span>
+                        </h2>
+                        <span className="text-xs text-amber-800">Threshold: &le; 5 units</span>
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 max-h-64 overflow-y-auto pr-1">
+                        {lowStockVariants.map(({ product: p, variant: v, isOutOfStock }) => (
+                          <div
+                            key={`${p.id}-${v.id}`}
+                            className="p-3 rounded-lg bg-[#FAF7F0] border border-amber-200 flex items-center justify-between gap-3 text-xs"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="font-medium text-[#11110F] truncate">{p.titleEn}</div>
+                              <div className="text-[#5A5750] truncate">
+                                {v.labelEn || v.labelBn} · <span className="font-mono-num">{v.sku}</span>
+                              </div>
+                              <span
+                                className={`inline-block font-mono-num text-[10px] font-semibold px-2 py-0.5 rounded ${
+                                  isOutOfStock
+                                    ? 'bg-red-100 text-red-800 border border-red-200'
+                                    : 'bg-amber-100 text-amber-900 border border-amber-300'
+                                }`}
+                              >
+                                {isOutOfStock ? 'OUT OF STOCK (0)' : `LOW STOCK (${v.stock})`}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => startEditProduct(p)}
+                              className="atelier-btn-secondary px-2.5 py-1.5 text-[11px] text-[#8F6E2C] shrink-0"
+                            >
+                              Restock
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
                     <form
                       onSubmit={editingCat ? handleSaveEditedCategory : handleCreateCategory}
@@ -3141,6 +3706,16 @@ export function AdminPortal({
                             : setNewCatEn(e.target.value)
                         }
                         className="atelier-input"
+                      />
+                      <input
+                        placeholder="URL Slug (optional, e.g. festive-three-piece)"
+                        value={editingCat ? editingCat.slug : newCatSlug}
+                        onChange={(e) =>
+                          editingCat
+                            ? setEditingCat({ ...editingCat, slug: e.target.value })
+                            : setNewCatSlug(e.target.value)
+                        }
+                        className="atelier-input font-mono-num text-xs"
                       />
                       <input
                         placeholder="Description (Bengali)"
@@ -3343,6 +3918,13 @@ export function AdminPortal({
                         />
                       </div>
 
+                      <input
+                        placeholder="Product URL Slug (optional, e.g. emerald-velvet-three-piece)"
+                        value={prodSlug}
+                        onChange={(e) => setProdSlug(e.target.value)}
+                        className="atelier-input text-xs py-2 font-mono-num"
+                      />
+
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <textarea
                           rows={2}
@@ -3535,6 +4117,59 @@ export function AdminPortal({
                             />
                           </label>
                         </div>
+                      </div>
+
+                      {/* Showcase Video Upload & URL */}
+                      <div className="p-4 rounded-lg bg-[#F3EEE3] border border-[#11110F]/10 space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-[#8F6E2C] inline-flex items-center gap-1.5">
+                            <Film className="w-3.5 h-3.5" />
+                            <span>Product Showcase Video (MP4 / WebM, Max 15 MB)</span>
+                          </span>
+                          {prodPromoVideoUrl && (
+                            <button
+                              type="button"
+                              onClick={() => setProdPromoVideoUrl('')}
+                              className="text-[11px] text-red-700 hover:underline"
+                            >
+                              Clear Video
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <input
+                            placeholder="https://... or uploaded MP4/WebM video URL"
+                            value={prodPromoVideoUrl}
+                            onChange={(e) => setProdPromoVideoUrl(e.target.value)}
+                            className="atelier-input flex-1 min-w-[180px] text-xs py-1.5 font-mono-num"
+                          />
+                          <label className="atelier-btn-secondary px-3 py-1.5 text-xs cursor-pointer inline-flex items-center gap-1.5">
+                            <Upload className="w-3.5 h-3.5 text-[#8F6E2C]" />
+                            <span>{uploadingVideo ? 'Uploading...' : 'Upload Video'}</span>
+                            <input
+                              type="file"
+                              accept="video/mp4,video/webm"
+                              disabled={uploadingVideo}
+                              className="hidden"
+                              onChange={(e) => {
+                                const f = e.target.files?.[0];
+                                if (f) {
+                                  void uploadVideoFile(f, (u) => setProdPromoVideoUrl(u));
+                                }
+                              }}
+                            />
+                          </label>
+                        </div>
+                        {prodPromoVideoUrl.trim() && isSafeMediaUrl(prodPromoVideoUrl.trim()) && (
+                          <video
+                            key={prodPromoVideoUrl.trim()}
+                            src={prodPromoVideoUrl.trim()}
+                            controls
+                            playsInline
+                            preload="metadata"
+                            className="w-full max-h-48 rounded-lg bg-[#11110F] object-cover border border-[#11110F]/15"
+                          />
+                        )}
                       </div>
 
                       {/* Multi-Variant Editor */}
@@ -3890,7 +4525,7 @@ export function AdminPortal({
                     <h2 className="font-display text-xl font-semibold text-[#11110F]">
                       Create New Promo Landing Funnel
                     </h2>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-3">
                       <input
                         required
                         placeholder="Campaign Title (BN)"
@@ -3904,6 +4539,12 @@ export function AdminPortal({
                         value={newPromoTitleEn}
                         onChange={(e) => setNewPromoTitleEn(e.target.value)}
                         className="atelier-input text-xs py-2"
+                      />
+                      <input
+                        placeholder="Funnel Slug (e.g. eid-velvet)"
+                        value={newPromoSlug}
+                        onChange={(e) => setNewPromoSlug(e.target.value)}
+                        className="atelier-input text-xs py-2 font-mono-num"
                       />
                       <select
                         aria-label="Featured Promo Product"
@@ -3934,7 +4575,7 @@ export function AdminPortal({
 
                   {promoPages.map((pp) => (
                     <div key={pp.id} className="atelier-panel p-6 space-y-4">
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                      <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
                         <div>
                           <label className="block text-xs text-[#5A5750] mb-1.5">
                             Promo Title (BN)
@@ -3969,6 +4610,22 @@ export function AdminPortal({
                         </div>
                         <div>
                           <label className="block text-xs text-[#5A5750] mb-1.5">
+                            Funnel URL Slug (/promo/slug)
+                          </label>
+                          <input
+                            value={pp.slug}
+                            onChange={(e) =>
+                              setPromoPages((prev) =>
+                                prev.map((x) =>
+                                  x.id === pp.id ? { ...x, slug: e.target.value } : x
+                                )
+                              )
+                            }
+                            className="atelier-input text-xs py-2.5 font-mono-num"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-[#5A5750] mb-1.5">
                             Offer Price (BDT)
                           </label>
                           <input
@@ -3987,22 +4644,120 @@ export function AdminPortal({
                           />
                         </div>
                       </div>
-                      <div className="flex items-center justify-between gap-4 pt-2 border-t border-[#11110F]/10">
-                        <label className="flex items-center gap-2 text-xs text-[#11110F] cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={pp.isPublished}
-                            onChange={(e) =>
-                              setPromoPages((prev) =>
-                                prev.map((x) =>
-                                  x.id === pp.id ? { ...x, isPublished: e.target.checked } : x
-                                )
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <input
+                          placeholder="Subtitle (BN)"
+                          value={pp.subtitleBn}
+                          onChange={(e) =>
+                            setPromoPages((prev) =>
+                              prev.map((x) =>
+                                x.id === pp.id ? { ...x, subtitleBn: e.target.value } : x
                               )
-                            }
-                            className="accent-[#C8A45D]"
+                            )
+                          }
+                          className="atelier-input text-xs py-2"
+                        />
+                        <input
+                          placeholder="Subtitle (EN)"
+                          value={pp.subtitleEn}
+                          onChange={(e) =>
+                            setPromoPages((prev) =>
+                              prev.map((x) =>
+                                x.id === pp.id ? { ...x, subtitleEn: e.target.value } : x
+                              )
+                            )
+                          }
+                          className="atelier-input text-xs py-2"
+                        />
+                        <input
+                          placeholder="Video / Offer Caption (BN)"
+                          value={pp.promoVideoCaptionBn}
+                          onChange={(e) =>
+                            setPromoPages((prev) =>
+                              prev.map((x) =>
+                                x.id === pp.id ? { ...x, promoVideoCaptionBn: e.target.value } : x
+                              )
+                            )
+                          }
+                          className="atelier-input text-xs py-2"
+                        />
+                        <input
+                          placeholder="Video / Offer Caption (EN)"
+                          value={pp.promoVideoCaptionEn}
+                          onChange={(e) =>
+                            setPromoPages((prev) =>
+                              prev.map((x) =>
+                                x.id === pp.id ? { ...x, promoVideoCaptionEn: e.target.value } : x
+                              )
+                            )
+                          }
+                          className="atelier-input text-xs py-2"
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <input
+                          placeholder="Hero Image URL"
+                          value={pp.heroImageUrl}
+                          onChange={(e) =>
+                            setPromoPages((prev) =>
+                              prev.map((x) =>
+                                x.id === pp.id ? { ...x, heroImageUrl: e.target.value } : x
+                              )
+                            )
+                          }
+                          className="atelier-input flex-1 min-w-[200px] text-xs py-2 font-mono-num"
+                        />
+                        <label className="atelier-btn-secondary px-3.5 py-2 text-xs cursor-pointer shrink-0">
+                          Upload Hero Image
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp"
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              if (f) {
+                                void uploadImageFile(f, 'promos', (u) =>
+                                  setPromoPages((prev) =>
+                                    prev.map((x) =>
+                                      x.id === pp.id ? { ...x, heroImageUrl: u } : x
+                                    )
+                                  )
+                                );
+                              }
+                            }}
                           />
-                          <span>Published</span>
                         </label>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-[#11110F]/10">
+                        <div className="flex flex-wrap items-center gap-4">
+                          <label className="flex items-center gap-2 text-xs text-[#11110F] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={pp.isPublished}
+                              onChange={(e) =>
+                                setPromoPages((prev) =>
+                                  prev.map((x) =>
+                                    x.id === pp.id ? { ...x, isPublished: e.target.checked } : x
+                                  )
+                                )
+                              }
+                              className="accent-[#C8A45D]"
+                            />
+                            <span>Published</span>
+                          </label>
+                          <a
+                            href={`/promo/${encodeURIComponent(pp.slug)}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-xs font-mono-num text-[#8F6E2C] hover:underline inline-flex items-center gap-1"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            <span>/promo/{pp.slug}</span>
+                          </a>
+                        </div>
                         <div className="flex gap-2">
                           <button
                             type="button"
@@ -4040,6 +4795,7 @@ export function AdminPortal({
                   cms={cms}
                   setCms={setCms}
                   onSaveCms={handleSaveCms}
+                  onTransactionsChanged={() => void loadDashboard()}
                 />
               )}
 

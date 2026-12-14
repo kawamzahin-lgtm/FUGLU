@@ -5,9 +5,11 @@ import {
   calculateCartTotals,
   formatBDT,
   formatCartItemKey,
+  isValidBangladeshPhoneInput,
   resolveColorHex,
   type CartItem,
   type CustomerPublic,
+  type GatewayHealthStatusMap,
   type Language,
   type Order,
   type PaymentMethod,
@@ -84,9 +86,7 @@ export function CheckoutModal({
   const [error, setError] = useState('');
   const [confirmedOrder, setConfirmedOrder] = useState<Order | null>(null);
   const [pdfBusy, setPdfBusy] = useState(false);
-  const [gatewayHealth, setGatewayHealth] = useState<{ configured: boolean; sandbox: boolean } | null>(
-    null
-  );
+  const [gatewayHealth, setGatewayHealth] = useState<GatewayHealthStatusMap | null>(null);
   const [turnstileToken, setTurnstileToken] = useState<string | undefined>(undefined);
   const [turnstileResetSignal, setTurnstileResetSignal] = useState(0);
   const idempotencyKeyRef = useRef<string>(
@@ -101,11 +101,8 @@ export function CheckoutModal({
       idempotencyKeyRef.current = `idem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
       let active = true;
       void fetchGatewayHealthStatus().then((h) => {
-        if (active && h?.sslcommerz) {
-          setGatewayHealth({
-            configured: Boolean(h.sslcommerz.configured),
-            sandbox: Boolean(h.sslcommerz.sandbox),
-          });
+        if (active && h) {
+          setGatewayHealth(h);
         }
       });
       return () => {
@@ -176,7 +173,16 @@ export function CheckoutModal({
 
   const methods = cms.paymentConfig.methods;
   const cardGatewayReady =
-    methods?.card?.apiConnectionStatus === 'configured' || Boolean(gatewayHealth?.configured);
+    methods?.card?.apiConnectionStatus === 'configured' || Boolean(gatewayHealth?.sslcommerz?.configured);
+  const bkashMerchantApi = methods?.bkash?.integrationMode === 'merchant_api';
+  const bkashMerchantReady =
+    bkashMerchantApi &&
+    (methods?.bkash?.apiConnectionStatus === 'configured' || Boolean(gatewayHealth?.bkash?.configured));
+  const nagadMerchantApi = methods?.nagad?.integrationMode === 'merchant_api';
+  const nagadMerchantReady =
+    nagadMerchantApi &&
+    (methods?.nagad?.apiConnectionStatus === 'configured' || Boolean(gatewayHealth?.nagad?.configured));
+  const rocketMerchantBlocked = methods?.rocket?.integrationMode === 'merchant_api';
   const availableMethods: PaymentMethod[] = (['cod', 'bkash', 'nagad', 'rocket', 'card'] as PaymentMethod[]).filter(
     (m) => methods?.[m]?.enabled || (m === 'card' && cardGatewayReady)
   );
@@ -224,6 +230,14 @@ export function CheckoutModal({
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError('');
+    if (!isValidBangladeshPhoneInput(phone)) {
+      setError(
+        lang === 'bn'
+          ? 'অনুগ্রহ করে সঠিক ১১ ডিজিটের বাংলাদেশি মোবাইল নম্বর লিখুন (যেমন 017XXXXXXXX)।'
+          : 'Please enter a valid 11-digit Bangladesh mobile number (e.g. 017XXXXXXXX).'
+      );
+      return;
+    }
     if (paymentMethod === 'card' && !cardGatewayReady) {
       setError(
         lang === 'bn'
@@ -232,10 +246,35 @@ export function CheckoutModal({
       );
       return;
     }
-    if (
-      (paymentMethod === 'bkash' || paymentMethod === 'nagad' || paymentMethod === 'rocket') &&
-      paymentRef.trim().length < 4
-    ) {
+    if (paymentMethod === 'bkash' && bkashMerchantApi && !bkashMerchantReady) {
+      setError(
+        lang === 'bn'
+          ? 'bKash Merchant API সার্ভার ক্রেডেনশিয়াল এখনো কনফিগার করা হয়নি। অনুগ্রহ করে COD বা অন্য পেমেন্ট মাধ্যম ব্যবহার করুন।'
+          : 'bKash Merchant API credentials are not configured on the server yet. Please use Cash on Delivery or another enabled method.'
+      );
+      return;
+    }
+    if (paymentMethod === 'nagad' && nagadMerchantApi && !nagadMerchantReady) {
+      setError(
+        lang === 'bn'
+          ? 'Nagad Merchant API সার্ভার ক্রেডেনশিয়াল এখনো কনফিগার করা হয়নি। অনুগ্রহ করে COD বা অন্য পেমেন্ট মাধ্যম ব্যবহার করুন।'
+          : 'Nagad Merchant API credentials are not configured on the server yet. Please use Cash on Delivery or another enabled method.'
+      );
+      return;
+    }
+    if (paymentMethod === 'rocket' && rocketMerchantBlocked) {
+      setError(
+        lang === 'bn'
+          ? 'DBBL Rocket ডিরেক্ট মার্চেন্ট API-এর জন্য ব্যাংক অনবোর্ডিং প্রয়োজন। ম্যানুয়াল TrxID অথবা অন্য পেমেন্ট মাধ্যম ব্যবহার করুন।'
+          : 'Direct DBBL Rocket Merchant API requires bank onboarding and is currently unavailable. Please select another payment method.'
+      );
+      return;
+    }
+    const requiresManualRef =
+      (paymentMethod === 'bkash' && !bkashMerchantApi) ||
+      (paymentMethod === 'nagad' && !nagadMerchantApi) ||
+      (paymentMethod === 'rocket' && !rocketMerchantBlocked);
+    if (requiresManualRef && paymentRef.trim().length < 4) {
       setError(
         lang === 'bn'
           ? 'মোবাইল পেমেন্টের ট্রানজেকশন আইডি অথবা শেষ ৪ ডিজিট লিখুন।'
@@ -504,6 +543,7 @@ export function CheckoutModal({
                       void downloadOrderInvoicePdf({
                         orderNumber: confirmedOrder.orderNumber,
                         phone: confirmedOrder.customerPhone,
+                        lang,
                         mockOrder: confirmedOrder,
                       })
                         .catch((err) => setError(parseErrorMessage(err)))
@@ -633,6 +673,7 @@ export function CheckoutModal({
                         id="chk-phone"
                         required
                         value={phone}
+                        placeholder="017XXXXXXXX"
                         onChange={(e) => setPhone(e.target.value)}
                         className="atelier-input-dark w-full px-3.5 py-2.5 text-sm font-mono-num"
                       />
@@ -720,6 +761,11 @@ export function CheckoutModal({
                     {availableMethods.map((m) => {
                       const s = methods[m];
                       const isUnconfiguredCard = m === 'card' && !cardGatewayReady;
+                      const isUnconfiguredBkashApi = m === 'bkash' && bkashMerchantApi && !bkashMerchantReady;
+                      const isUnconfiguredNagadApi = m === 'nagad' && nagadMerchantApi && !nagadMerchantReady;
+                      const isRocketBlocked = m === 'rocket' && rocketMerchantBlocked;
+                      const isMethodBlocked =
+                        isUnconfiguredCard || isUnconfiguredBkashApi || isUnconfiguredNagadApi || isRocketBlocked;
                       return (
                         <button
                           key={m}
@@ -729,7 +775,7 @@ export function CheckoutModal({
                             paymentMethod === m
                               ? 'border-[#C8A45D] bg-[#C8A45D]/16 text-[#F3EEE3]'
                               : 'border-[#F3EEE3]/15 bg-[#11110F] text-[#9B9488] hover:text-[#F3EEE3]'
-                          } ${isUnconfiguredCard ? 'opacity-75' : ''}`}
+                          } ${isMethodBlocked ? 'opacity-75' : ''}`}
                         >
                           <div>{lang === 'bn' ? s.displayNameBn : s.displayNameEn}</div>
                           {isUnconfiguredCard && (
@@ -739,7 +785,30 @@ export function CheckoutModal({
                           )}
                           {m === 'card' && cardGatewayReady && (
                             <div className="text-[10px] text-[#C8A45D] mt-0.5">
-                              SSLCommerz ({gatewayHealth?.sandbox ? 'Sandbox' : 'Live'})
+                              SSLCommerz ({gatewayHealth?.sslcommerz?.sandbox ? 'Sandbox' : 'Live'})
+                            </div>
+                          )}
+                          {m === 'bkash' && bkashMerchantApi && (
+                            <div className="text-[10px] text-[#C8A45D] mt-0.5">
+                              {bkashMerchantReady
+                                ? `bKash API (${gatewayHealth?.bkash?.sandbox ? 'Sandbox' : 'Live'})`
+                                : lang === 'bn'
+                                  ? 'API অপেক্ষমাণ'
+                                  : 'API Pending'}
+                            </div>
+                          )}
+                          {m === 'nagad' && nagadMerchantApi && (
+                            <div className="text-[10px] text-[#C8A45D] mt-0.5">
+                              {nagadMerchantReady
+                                ? `Nagad API (${gatewayHealth?.nagad?.sandbox ? 'Sandbox' : 'Live'})`
+                                : lang === 'bn'
+                                  ? 'API অপেক্ষমাণ'
+                                  : 'API Pending'}
+                            </div>
+                          )}
+                          {isRocketBlocked && (
+                            <div className="text-[10px] text-amber-300 mt-0.5">
+                              {lang === 'bn' ? 'অনবোর্ডিং আবশ্যক' : 'Bank Onboarding Required'}
                             </div>
                           )}
                         </button>
@@ -755,16 +824,18 @@ export function CheckoutModal({
                         </span>
                         <span className="font-mono-num text-[#C8A45D]">
                           {paymentMethod === 'card' && cardGatewayReady
-                            ? `SSLCOMMERZ ${gatewayHealth?.sandbox ? 'SANDBOX' : 'LIVE'}`
-                            : activeSetting.apiConnectionStatus === 'manual_only'
-                              ? lang === 'bn'
-                                ? 'ম্যানুয়াল ভেরিফিকেশন'
-                                : 'Manual Verification'
-                              : activeSetting.apiConnectionStatus === 'not_configured'
-                                ? lang === 'bn'
-                                  ? 'API সংযুক্ত নয়'
-                                  : 'API Not Configured'
-                                : activeSetting.environmentMode.toUpperCase()}
+                            ? `SSLCOMMERZ ${gatewayHealth?.sslcommerz?.sandbox ? 'SANDBOX' : 'LIVE'}`
+                            : paymentMethod === 'bkash' && bkashMerchantReady
+                              ? `BKASH API ${gatewayHealth?.bkash?.sandbox ? 'SANDBOX' : 'LIVE'}`
+                              : paymentMethod === 'nagad' && nagadMerchantReady
+                                ? `NAGAD API ${gatewayHealth?.nagad?.sandbox ? 'SANDBOX' : 'LIVE'}`
+                                : activeSetting.integrationMode === 'manual'
+                                  ? lang === 'bn'
+                                    ? 'ম্যানুয়াল ভেরিফিকেশন'
+                                    : 'Manual Verification'
+                                  : lang === 'bn'
+                                    ? 'API সংযুক্ত নয়'
+                                    : 'API Not Configured'}
                         </span>
                       </div>
 
@@ -783,9 +854,49 @@ export function CheckoutModal({
                         </p>
                       )}
 
-                      {(paymentMethod === 'bkash' ||
-                        paymentMethod === 'nagad' ||
-                        paymentMethod === 'rocket') && (
+                      {paymentMethod === 'bkash' && bkashMerchantApi && (
+                        bkashMerchantReady ? (
+                          <p className="text-emerald-200 bg-emerald-950/40 border border-emerald-400/30 rounded-lg p-2.5">
+                            {lang === 'bn'
+                              ? 'অর্ডার কনফার্ম করলে অফিসিয়াল bKash টোকেনাইজড পেমেন্ট গেটওয়েতে নিয়ে যাওয়া হবে — ম্যানুয়াল TrxID লিখতে হবে না।'
+                              : 'Confirming your order redirects securely to the official bKash Tokenized Checkout gateway — no manual TrxID needed.'}
+                          </p>
+                        ) : (
+                          <p className="text-amber-200 bg-amber-950/50 border border-amber-400/30 rounded-lg p-2.5">
+                            {lang === 'bn'
+                              ? 'bKash Merchant API সার্ভারে এখনো কনফিগার করা হয়নি। অ্যাডমিন প্যানেলে ম্যানুয়াল মোড চালু করুন অথবা COD বেছে নিন।'
+                              : 'bKash Merchant API credentials are not configured on the server yet. Please switch to Cash on Delivery or another payment method.'}
+                          </p>
+                        )
+                      )}
+
+                      {paymentMethod === 'nagad' && nagadMerchantApi && (
+                        nagadMerchantReady ? (
+                          <p className="text-emerald-200 bg-emerald-950/40 border border-emerald-400/30 rounded-lg p-2.5">
+                            {lang === 'bn'
+                              ? 'অর্ডার কনফার্ম করলে অফিসিয়াল Nagad পেমেন্ট গেটওয়েতে নিয়ে যাওয়া হবে — ম্যানুয়াল TrxID লিখতে হবে না।'
+                              : 'Confirming your order redirects securely to the official Nagad Checkout gateway — no manual TrxID needed.'}
+                          </p>
+                        ) : (
+                          <p className="text-amber-200 bg-amber-950/50 border border-amber-400/30 rounded-lg p-2.5">
+                            {lang === 'bn'
+                              ? 'Nagad Merchant API সার্ভারে এখনো কনফিগার করা হয়নি। অনুগ্রহ করে COD বা অন্য পেমেন্ট মাধ্যম ব্যবহার করুন।'
+                              : 'Nagad Merchant API credentials are not configured on the server yet. Please use Cash on Delivery or another payment method.'}
+                          </p>
+                        )
+                      )}
+
+                      {paymentMethod === 'rocket' && rocketMerchantBlocked && (
+                        <p className="text-amber-200 bg-amber-950/50 border border-amber-400/30 rounded-lg p-2.5">
+                          {lang === 'bn'
+                            ? 'DBBL Rocket ডিরেক্ট মার্চেন্ট API ব্যবহারের জন্য অফিসিয়াল ব্যাংক অনবোর্ডিং প্রয়োজন। বর্তমানে এই মাধ্যমটি অনুপলব্ধ — অনুগ্রহ করে অন্য পেমেন্ট মাধ্যম বেছে নিন।'
+                            : 'Direct DBBL Rocket Merchant API requires official bank onboarding and is disabled. Please select Cash on Delivery, bKash, Nagad, or Card.'}
+                        </p>
+                      )}
+
+                      {((paymentMethod === 'bkash' && !bkashMerchantApi) ||
+                        (paymentMethod === 'nagad' && !nagadMerchantApi) ||
+                        (paymentMethod === 'rocket' && !rocketMerchantBlocked)) && (
                         <>
                           <p className="text-[#F3EEE3]">
                             {paymentMethod.toUpperCase()} Account:{' '}

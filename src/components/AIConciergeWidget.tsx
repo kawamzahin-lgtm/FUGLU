@@ -2,6 +2,8 @@ import { useState, type FormEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { MessageCircle, Send, Sparkles, TicketCheck, X } from 'lucide-react';
 import {
+  buildMessengerUrl,
+  buildWhatsAppUrl,
   isValidPublicHttpUrl,
   type CustomerPublic,
   type Language,
@@ -129,8 +131,13 @@ export function AIConciergeWidget({
     }
   }
 
-  const hasWhatsapp = Boolean(cms.socialLinks.whatsappNumber.replace(/[^0-9]/g, ''));
-  const hasMessenger = Boolean(cms.socialLinks.messengerUsername.trim());
+  const whatsappUrl = buildWhatsAppUrl(
+    cms.socialLinks.whatsappNumber,
+    orderNumber.trim()
+      ? `Hello FUGLU COLLECTION concierge, I need assistance with Order ${orderNumber.trim().toUpperCase()}.`
+      : undefined
+  );
+  const messengerUrl = buildMessengerUrl(cms.socialLinks.messengerUsername);
   const safeFacebookUrl = isValidPublicHttpUrl(cms.socialLinks.facebookUrl)
     ? cms.socialLinks.facebookUrl.trim()
     : '';
@@ -242,13 +249,13 @@ export function AIConciergeWidget({
                 />
               </div>
 
-              {(hasWhatsapp || hasMessenger || safeFacebookUrl) && (
+              {(whatsappUrl || messengerUrl || safeFacebookUrl) && (
                 <div className="flex items-center justify-between pt-1.5 border-t border-[#F3EEE3]/10">
                   <span>{lang === 'bn' ? 'সরাসরি চ্যাট:' : 'Direct channels:'}</span>
                   <div className="flex items-center gap-3">
-                    {hasWhatsapp && (
+                    {whatsappUrl && (
                       <a
-                        href={`https://wa.me/${cms.socialLinks.whatsappNumber.replace(/[^0-9]/g, '')}`}
+                        href={whatsappUrl}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="text-[#C8A45D] hover:underline"
@@ -256,9 +263,9 @@ export function AIConciergeWidget({
                         {t(lang, 'chatWhatsApp')}
                       </a>
                     )}
-                    {hasMessenger && (
+                    {messengerUrl && (
                       <a
-                        href={`https://m.me/${encodeURIComponent(cms.socialLinks.messengerUsername.trim())}`}
+                        href={messengerUrl}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="text-[#C8A45D] hover:underline"

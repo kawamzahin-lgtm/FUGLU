@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { Check, Heart, Minus, Plus, ShoppingBag, X } from 'lucide-react';
+import { Check, Film, Heart, Minus, Plus, ShoppingBag, X } from 'lucide-react';
 import {
   findBestVariantForColor,
   formatBDT,
@@ -9,6 +9,7 @@ import {
   getVariantsForColor,
   isColorInStock,
   isCosmeticsCategory,
+  isSafeMediaUrl,
   type Category,
   type Language,
   type Product,
@@ -49,6 +50,7 @@ export function ProductDetailModal({
   const [selectedColor, setSelectedColor] = useState<string>('');
   const [selectedVariantId, setSelectedVariantId] = useState<string>('');
   const [activeImageIdx, setActiveImageIdx] = useState(0);
+  const [showVideo, setShowVideo] = useState(false);
   const [quantity, setQuantity] = useState(1);
 
   const isCosmetics = useMemo(
@@ -78,6 +80,7 @@ export function ProductDetailModal({
       : product.variants.find((v) => v.stock > 0) || product.variants[0];
     setSelectedVariantId(bestVariant?.id || '');
     setActiveImageIdx(0);
+    setShowVideo(false);
     setQuantity(1);
   }, [product, categories, initialColor]);
 
@@ -123,6 +126,7 @@ export function ProductDetailModal({
   );
 
   const currentImg = displayImages[activeImageIdx] || displayImages[0] || product?.images[0] || '';
+  const hasPromoVideo = Boolean(product?.promoVideoUrl && isSafeMediaUrl(product.promoVideoUrl));
 
   return (
     <AnimatePresence>
@@ -160,35 +164,50 @@ export function ProductDetailModal({
               {/* Left Editorial Gallery */}
               <div className="md:col-span-6 bg-[#11110F] p-5 sm:p-6 flex flex-col gap-4 border-b md:border-b-0 md:border-r border-[#F3EEE3]/12">
                 <div className="relative overflow-hidden rounded-xl border border-[#F3EEE3]/12">
-                  <AnimatePresence mode="wait">
-                    <motion.div
-                      key={currentImg}
-                      initial={{ opacity: 0.35 }}
-                      animate={{ opacity: 1 }}
-                      exit={{ opacity: 0.35 }}
-                      transition={{ duration: 0.22, ease: ATELIER_EASE }}
-                    >
-                      <MediaImage
-                        src={currentImg}
-                        alt={lang === 'bn' ? product.titleBn : product.titleEn}
-                        aspectClass="aspect-[4/3] sm:aspect-[4/5]"
-                        surface="dark"
-                        className="rounded-xl"
-                      />
-                    </motion.div>
-                  </AnimatePresence>
+                  {showVideo && hasPromoVideo && product.promoVideoUrl ? (
+                    <video
+                      key={product.promoVideoUrl}
+                      src={product.promoVideoUrl}
+                      poster={displayImages[0] || product.images[0]}
+                      controls
+                      playsInline
+                      preload="metadata"
+                      className="w-full aspect-[4/3] sm:aspect-[4/5] rounded-xl object-cover bg-[#11110F]"
+                    />
+                  ) : (
+                    <AnimatePresence mode="wait">
+                      <motion.div
+                        key={currentImg}
+                        initial={{ opacity: 0.35 }}
+                        animate={{ opacity: 1 }}
+                        exit={{ opacity: 0.35 }}
+                        transition={{ duration: 0.22, ease: ATELIER_EASE }}
+                      >
+                        <MediaImage
+                          src={currentImg}
+                          alt={lang === 'bn' ? product.titleBn : product.titleEn}
+                          aspectClass="aspect-[4/3] sm:aspect-[4/5]"
+                          surface="dark"
+                          className="rounded-xl"
+                        />
+                      </motion.div>
+                    </AnimatePresence>
+                  )}
                 </div>
 
-                {displayImages.length > 1 && (
+                {(displayImages.length > 1 || hasPromoVideo) && (
                   <div className="flex gap-2.5 overflow-x-auto pb-1">
                     {displayImages.map((img, idx) => (
                       <button
                         key={`${img}-${idx}`}
                         type="button"
-                        onClick={() => setActiveImageIdx(idx)}
+                        onClick={() => {
+                          setShowVideo(false);
+                          setActiveImageIdx(idx);
+                        }}
                         aria-label={`View image ${idx + 1}`}
                         className={`w-16 h-20 rounded-lg overflow-hidden border transition-all shrink-0 ${
-                          idx === activeImageIdx
+                          !showVideo && idx === activeImageIdx
                             ? 'border-[#C8A45D] ring-1 ring-[#C8A45D]/40'
                             : 'border-[#F3EEE3]/15 opacity-60 hover:opacity-100'
                         }`}
@@ -205,6 +224,23 @@ export function ProductDetailModal({
                         />
                       </button>
                     ))}
+                    {hasPromoVideo && (
+                      <button
+                        type="button"
+                        onClick={() => setShowVideo(true)}
+                        aria-label={lang === 'bn' ? 'প্রোডাক্ট ভিডিও দেখুন' : 'Play showcase video'}
+                        className={`w-16 h-20 rounded-lg border transition-all shrink-0 flex flex-col items-center justify-center gap-1 bg-[#1B1B18] text-[#C8A45D] ${
+                          showVideo
+                            ? 'border-[#C8A45D] ring-1 ring-[#C8A45D]/40'
+                            : 'border-[#F3EEE3]/20 opacity-75 hover:opacity-100'
+                        }`}
+                      >
+                        <Film className="w-4 h-4" />
+                        <span className="text-[10px] font-sans-ui uppercase tracking-wider">
+                          {lang === 'bn' ? 'ভিডিও' : 'Video'}
+                        </span>
+                      </button>
+                    )}
                   </div>
                 )}
               </div>

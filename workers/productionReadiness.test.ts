@@ -6,9 +6,12 @@ import type { Order } from '../src/lib/commerce';
 import { DEFAULT_CATEGORIES, DEFAULT_CMS, DEFAULT_PRODUCTS, DEFAULT_PROMO_PAGES, DEFAULT_TRACKING } from '../src/lib/defaultSeed';
 import { dispatchTransactionalEmail, renderOrderEmailTemplate } from './emailService';
 import { handleWorkerRequest } from './index';
-import { detectImageSignatureAndDimensions } from './mediaPipeline';
+import {
+  detectImageSignatureAndDimensions,
+  detectVideoSignature,
+} from './mediaPipeline';
 import { resetMetaCapiPurchaseDedupeForTest } from './metaCapi';
-import { buildOrderInvoicePdfBytes } from './pdfInvoice';
+import { buildOrderInvoicePdfBytes, tokenizeMixedPdfRuns } from './pdfInvoice';
 import {
   CF_RATE_LIMITER_BASE_THRESHOLD,
   checkDistributedRateLimit,
@@ -954,6 +957,7 @@ test('SSLCommerz hardening: valid response verifies order, deduplicates duplicat
 
     // Swap DB fetch to point to unverified order and transaction
     const oldFetch = globalThis.fetch;
+    let atomicRestoreCalls = 0;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       const u = new URL(urlStr);
@@ -964,6 +968,26 @@ test('SSLCommerz hardening: valid response verifies order, deduplicates duplicat
           return Response.json([unverifiedTxRow]);
         }
         return Response.json([unverifiedTxRow]);
+      }
+      if (u.pathname === '/rest/v1/rpc/update_order_status_atomic') {
+        atomicRestoreCalls += 1;
+        const rpcArgs = JSON.parse(String(init?.body || '{}')) as {
+          p_status?: string;
+          p_payment_verification_status?: string;
+        };
+        const alreadyRestored = Boolean(unverifiedOrderRow.stock_restored_at);
+        if (rpcArgs.p_status) unverifiedOrderRow.status = rpcArgs.p_status;
+        if (rpcArgs.p_payment_verification_status) {
+          unverifiedOrderRow.payment_verification_status = rpcArgs.p_payment_verification_status;
+        }
+        if (!alreadyRestored) {
+          unverifiedOrderRow.stock_restored_at = '2026-12-14T00:00:00.000Z';
+        }
+        return Response.json({
+          ok: true,
+          stockRestored: !alreadyRestored,
+          status: unverifiedOrderRow.status,
+        });
       }
       if (u.pathname === '/rest/v1/orders') {
         if ((init?.method || 'GET').toUpperCase() === 'PATCH') {
@@ -990,7 +1014,10 @@ test('SSLCommerz hardening: valid response verifies order, deduplicates duplicat
     assert.equal(validCancelRes.status, 302);
     assert.ok((validCancelRes.headers.get('Location') || '').includes('payment=cancelled'));
     assert.equal(unverifiedTxRow.status, 'cancelled');
+    assert.equal(unverifiedOrderRow.status, 'cancelled');
     assert.equal(unverifiedOrderRow.payment_verification_status, 'failed');
+    assert.equal(atomicRestoreCalls, 1);
+    assert.ok(unverifiedOrderRow.stock_restored_at);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -1234,14 +1261,31 @@ test('Meta CAPI overrides client Purchase totalBDT with DB total and deduplicate
   }
 });
 
-test('PDF commercial invoice generator produces valid PDF-1.4 bytes and enforces phone auth on /api/orders/invoice', async () => {
-  const ord = sampleOrder();
-  const bytes = buildOrderInvoicePdfBytes(ord, { brandName: 'FUGLU COLLECTION' });
-  const text = new TextDecoder().decode(bytes);
-  assert.ok(text.startsWith('%PDF-1.4'));
-  assert.ok(text.trimEnd().endsWith('%%EOF'));
-  assert.ok(text.includes('INV-FC-2026-99001'));
-  assert.ok(text.includes('BDT 4,920'));
+test('PDF commercial invoice generator produces valid Unicode BN+EN PDF bytes with Hind Siliguri fonts and enforces phone auth on /api/orders/invoice', async () => {
+  const mixedRuns = tokenizeMixedPdfRuns('ফুগলু কালেকশন | FC-2026-99001');
+  assert.equal(mixedRuns.some((r) => r.script === 'bn' && r.text.includes('ফুগলু')), true);
+  assert.equal(mixedRuns.some((r) => r.script === 'latin' && r.text.includes('FC-2026-99001')), true);
+
+  const ord = sampleOrder({
+    customerName: 'সামিরা রহমান',
+    address: 'বাসা ১৪, রোড ৯, বনানী',
+    city: 'ঢাকা',
+  });
+
+  const enBytes = await buildOrderInvoicePdfBytes(ord, { brandName: 'FUGLU COLLECTION' }, { lang: 'en' });
+  const enText = new TextDecoder().decode(enBytes);
+  assert.ok(enText.startsWith('%PDF-1.'));
+  assert.ok(enText.trimEnd().endsWith('%%EOF'));
+  assert.ok(enText.includes('/Type0'));
+  assert.ok(enText.includes('/ToUnicode'));
+  assert.ok(enBytes.byteLength > 10000);
+
+  const bnBytes = await buildOrderInvoicePdfBytes(ord, { brandName: 'FUGLU COLLECTION' }, { lang: 'bn' });
+  const bnText = new TextDecoder().decode(bnBytes);
+  assert.ok(bnText.startsWith('%PDF-1.'));
+  assert.ok(bnText.trimEnd().endsWith('%%EOF'));
+  assert.ok(bnText.includes('/CIDFontType2'));
+  assert.ok(bnBytes.byteLength > 10000);
 
   // Route check via mockOrder in dev mode
   const devEnv = makeEnv({
@@ -1258,6 +1302,7 @@ test('PDF commercial invoice generator produces valid PDF-1.4 bytes and enforces
       body: JSON.stringify({
         orderNumber: ord.orderNumber,
         phone: '01899999999',
+        lang: 'bn',
         mockOrder: ord,
       }),
     }),
@@ -1272,6 +1317,7 @@ test('PDF commercial invoice generator produces valid PDF-1.4 bytes and enforces
       body: JSON.stringify({
         orderNumber: ord.orderNumber,
         phone: ord.customerPhone,
+        lang: 'bn',
         mockOrder: ord,
       }),
     }),
@@ -1280,7 +1326,7 @@ test('PDF commercial invoice generator produces valid PDF-1.4 bytes and enforces
   assert.equal(okRes.status, 200);
   assert.equal(okRes.headers.get('Content-Type'), 'application/pdf');
   const pdfBuf = await okRes.arrayBuffer();
-  assert.ok(new TextDecoder().decode(pdfBuf).startsWith('%PDF-1.4'));
+  assert.ok(new TextDecoder().decode(pdfBuf).startsWith('%PDF-1.'));
 });
 
 test('transactional email reports unconfigured honestly, renders templates safely, and retries transient failures', async () => {
@@ -1655,11 +1701,13 @@ test('Cloudflare Workers Static Assets: wrangler.toml config, no _redirects loop
   assert.equal(viteConfig.includes('__dirname'), false);
 
   const env = makeEnv({
+    SUPABASE_URL: '',
+    SUPABASE_SERVICE_ROLE_KEY: '',
     ASSETS: {
       fetch: async (req: Request) => {
         const u = new URL(req.url);
         if (u.pathname === '/' || u.pathname === '/index.html') {
-          return new Response('<!doctype html><html><body>SPA Root</body></html>', {
+          return new Response('<!doctype html><html><head><title>FUGLU</title></head><body>SPA Root</body></html>', {
             status: 200,
             headers: { 'Content-Type': 'text/html; charset=utf-8' },
           });
@@ -1683,13 +1731,20 @@ test('Cloudflare Workers Static Assets: wrangler.toml config, no _redirects loop
   assert.equal(jsRes.status, 200);
   assert.ok((await jsRes.text()).includes('console.log'));
 
-  // 2. SPA client route falls back to index.html
+  // 2. Active SPA client product route returns 200 + injected SEO HTML
   const spaRes = await handleWorkerRequest(
-    new Request('https://fuglucollection.com/product/emerald-velvet-three-piece', { method: 'GET' }),
+    new Request('https://fuglucollection.com/product/emerald-zardozi-velvet-three-piece', { method: 'GET' }),
     env
   );
   assert.equal(spaRes.status, 200);
   assert.ok((await spaRes.text()).includes('SPA Root'));
+
+  // 2b. Missing product slug returns genuine HTTP 404
+  const missingProdRes = await handleWorkerRequest(
+    new Request('https://fuglucollection.com/product/non-existent-three-piece', { method: 'GET' }),
+    env
+  );
+  assert.equal(missingProdRes.status, 404);
 
   // 3. Unknown /api/* route MUST return 404 JSON, never index.html
   const api404 = await handleWorkerRequest(
@@ -1755,6 +1810,154 @@ test('Manager role support: migration 010 & /api/admin/* access without hardcode
     const data = (await res.json()) as { ok: boolean; logs: unknown[] };
     assert.equal(data.ok, true);
     assert.equal(data.logs.length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Phase 1: order lifecycle transition guards, atomic stock restoration, slug 409 collisions, video magic-bytes, and HTTP 404 SSR status', async () => {
+  // 1. Video magic-byte validator
+  const mp4Bytes = new Uint8Array(24);
+  mp4Bytes.set([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d], 0);
+  assert.deepEqual(detectVideoSignature(mp4Bytes), { mimeType: 'video/mp4', ext: 'mp4' });
+
+  const webmBytes = new Uint8Array(32);
+  webmBytes.set([0x1a, 0x45, 0xdf, 0xa3], 0);
+  webmBytes.set([0x77, 0x65, 0x62, 0x6d], 16); // 'webm'
+  assert.deepEqual(detectVideoSignature(webmBytes), { mimeType: 'video/webm', ext: 'webm' });
+
+  assert.equal(detectVideoSignature(new TextEncoder().encode('<svg onload="alert(1)"></svg>')), null);
+  assert.equal(detectVideoSignature(new TextEncoder().encode('<!doctype html><html></html>')), null);
+
+  // 2. Migration 011 structural check
+  const mig011 = fs.readFileSync(
+    path.resolve(process.cwd(), 'supabase/migrations/011_order_lifecycle_and_stock_restoration.sql'),
+    'utf8'
+  );
+  assert.ok(mig011.includes('stock_restored_at'));
+  assert.ok(mig011.includes('uq_products_slug_lower'));
+  assert.ok(mig011.includes('update_order_status_atomic'));
+  assert.ok(mig011.includes('INVALID_STATUS_TRANSITION'));
+
+  // 3. Worker Order Status Transition Guard (409 on illegal jump, 200 + idempotent restore on cancel) + Slug 409 Collision
+  const originalFetch = globalThis.fetch;
+  const orderRecord: Record<string, unknown> = {
+    id: 'ord-guard-1',
+    order_number: 'FC-2026-88111',
+    status: 'pending',
+    payment_verification_status: 'pending_cod',
+    stock_restored_at: null,
+  };
+  let rpcCount = 0;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+    if (u.pathname === '/auth/v1/user') {
+      return Response.json({ id: 'uid-admin', email: 'admin@fuglu.com', email_confirmed_at: '2026-01-01T00:00:00Z' });
+    }
+    if (u.pathname === '/rest/v1/admins') {
+      return Response.json([{ uid: 'uid-admin', role: 'super_admin' }]);
+    }
+    if (u.pathname === '/rest/v1/orders') {
+      return Response.json([orderRecord]);
+    }
+    if (u.pathname === '/rest/v1/rpc/update_order_status_atomic') {
+      rpcCount += 1;
+      const body = JSON.parse(String(init?.body || '{}')) as { p_status?: string };
+      const firstRestore = !orderRecord.stock_restored_at && body.p_status === 'cancelled';
+      if (body.p_status) orderRecord.status = body.p_status;
+      if (firstRestore) orderRecord.stock_restored_at = '2026-12-14T01:00:00.000Z';
+      return Response.json({ ok: true, stockRestored: firstRestore, status: orderRecord.status });
+    }
+    if (u.pathname === '/rest/v1/categories') {
+      return Response.json([{ id: 'cat-existing-1', slug: 'bridal-edit' }]);
+    }
+    return Response.json([]);
+  }) as typeof fetch;
+
+  try {
+    const env = makeEnv({
+      ASSETS: {
+        fetch: async (req: Request) => {
+          const u = new URL(req.url);
+          if (u.pathname === '/' || u.pathname === '/index.html') {
+            return new Response(
+              '<!doctype html><html><head><title>Default</title><meta name="description" content="d" /><meta name="robots" content="index, follow" /><meta property="og:title" content="t" /><meta property="og:description" content="d" /><meta property="og:type" content="website" /><meta name="twitter:title" content="t" /><meta name="twitter:description" content="d" /></head><body>SPA Root</body></html>',
+              { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+            );
+          }
+          return new Response('Not Found', { status: 404 });
+        },
+      },
+    });
+
+    // Illegal transition: pending -> delivered blocked with 409
+    const badTransition = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/api/admin/orders/status', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer admin-jwt' },
+        body: JSON.stringify({ orderNumber: 'FC-2026-88111', status: 'delivered' }),
+      }),
+      env
+    );
+    assert.equal(badTransition.status, 409);
+    assert.equal(rpcCount, 0);
+
+    // Legal transition: pending -> cancelled returns 200 and restores stock once
+    const cancel1 = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/api/admin/orders/status', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer admin-jwt' },
+        body: JSON.stringify({ orderNumber: 'FC-2026-88111', status: 'cancelled' }),
+      }),
+      env
+    );
+    assert.equal(cancel1.status, 200);
+    const c1Json = (await cancel1.json()) as { stockRestored?: boolean };
+    assert.equal(c1Json.stockRestored, true);
+
+    // Repeat cancelled transition is idempotent (stockRestored: false)
+    const cancel2 = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/api/admin/orders/status', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer admin-jwt' },
+        body: JSON.stringify({ orderNumber: 'FC-2026-88111', status: 'cancelled' }),
+      }),
+      env
+    );
+    assert.equal(cancel2.status, 200);
+    const c2Json = (await cancel2.json()) as { stockRestored?: boolean };
+    assert.equal(c2Json.stockRestored, false);
+
+    // Duplicate category slug rejected with 409 Conflict
+    const dupCat = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/api/admin/categories', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer admin-jwt' },
+        body: JSON.stringify({
+          id: 'cat-new-2',
+          slug: 'bridal-edit',
+          nameBn: 'ব্রাইডাল',
+          nameEn: 'Bridal',
+        }),
+      }),
+      env
+    );
+    assert.equal(dupCat.status, 409);
+
+    // Worker SSR HTTP 404 for unknown HTML routes & unknown /promo/:slug
+    const notFoundHtml = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/does-not-exist-anywhere', { method: 'GET' }),
+      env
+    );
+    assert.equal(notFoundHtml.status, 404);
+    assert.ok((await notFoundHtml.text()).includes('noindex, nofollow'));
+
+    const missingPromoHtml = await handleWorkerRequest(
+      new Request('https://fuglucollection.com/promo/non-existent-campaign', { method: 'GET' }),
+      env
+    );
+    assert.equal(missingPromoHtml.status, 404);
   } finally {
     globalThis.fetch = originalFetch;
   }

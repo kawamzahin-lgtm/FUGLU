@@ -240,3 +240,89 @@ test('mock session helpers toggle between guest, customer, and admin test modes'
 
   setMockSessionRole('none');
 });
+
+test('mockUpdateOrderStatus enforces transition guards and idempotently restores stock and promo usage on cancellation', () => {
+  const initial = resetMockStore();
+  const prod1 = initial.products.find((p) => p.id === 'prod-1');
+  assert.ok(prod1);
+  const startStock = prod1.variants[0].stock;
+  const startPromoUsed = initial.promoCodes.find((pc) => pc.code === 'ELEGANCE10')?.usedCount || 0;
+
+  const placed = mockPlaceOrder({
+    customerUid: MOCK_CUSTOMER_USER.uid,
+    customerName: 'Test Buyer',
+    customerPhone: '01711000222',
+    address: 'Gulshan 1',
+    city: 'Dhaka',
+    shippingZone: 'dhaka',
+    paymentMethod: 'cod',
+    promoCode: 'ELEGANCE10',
+    items: [{ productId: 'prod-1', variantId: prod1.variants[0].id, quantity: 2 }],
+  });
+
+  assert.equal(
+    getMockState().products.find((p) => p.id === 'prod-1')?.variants[0].stock,
+    startStock - 2
+  );
+  assert.equal(
+    getMockState().promoCodes.find((pc) => pc.code === 'ELEGANCE10')?.usedCount,
+    startPromoUsed + 1
+  );
+
+  // Illegal skip from pending -> delivered throws
+  assert.throws(() => {
+    mockUpdateOrderStatus({
+      orderId: placed.id,
+      orderNumber: placed.orderNumber,
+      status: 'delivered',
+    });
+  }, /Cannot transition order/);
+
+  // Cancelling restores stock and decrements promo usedCount once
+  const cancelRes1 = mockUpdateOrderStatus({
+    orderId: placed.id,
+    orderNumber: placed.orderNumber,
+    status: 'cancelled',
+  });
+  assert.equal(cancelRes1.stockRestored, true);
+  assert.equal(
+    getMockState().products.find((p) => p.id === 'prod-1')?.variants[0].stock,
+    startStock
+  );
+  assert.equal(
+    getMockState().promoCodes.find((pc) => pc.code === 'ELEGANCE10')?.usedCount,
+    startPromoUsed
+  );
+
+  // Idempotent repeat cancel does not double-restore
+  const cancelRes2 = mockUpdateOrderStatus({
+    orderId: placed.id,
+    orderNumber: placed.orderNumber,
+    status: 'cancelled',
+  });
+  assert.equal(cancelRes2.stockRestored, false);
+  assert.equal(
+    getMockState().products.find((p) => p.id === 'prod-1')?.variants[0].stock,
+    startStock
+  );
+
+  // Duplicate product slug throws
+  assert.throws(() => {
+    mockSaveProduct({
+      categoryId: 'cat-unstitched',
+      slug: prod1.slug,
+      titleBn: 'ডুপ্লিকেট',
+      titleEn: 'Duplicate Slug Product',
+      subtitleBn: 'Sub',
+      subtitleEn: 'Sub',
+      descriptionBn: 'Desc',
+      descriptionEn: 'Desc',
+      sku: 'FC-DUP-1',
+      priceBDT: 2000,
+      images: ['/src/assets/images/fuglu_dress_emerald_1796247328962.jpg'],
+      variants: [{ id: 'v-d1', labelBn: 'One', labelEn: 'One', sku: 'FC-DUP-1', stock: 5 }],
+      featured: false,
+      isActive: true,
+    });
+  }, /already in use/);
+});

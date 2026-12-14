@@ -54,6 +54,7 @@ function mapProduct(row: Record<string, unknown>): Product {
     sku: String(row.sku || ''),
     priceBDT: Number(row.price_bdt || 0),
     images: Array.isArray(row.images) ? (row.images as string[]) : [],
+    promoVideoUrl: typeof row.promo_video_url === 'string' && row.promo_video_url ? row.promo_video_url : undefined,
     variants: Array.isArray(row.variants) ? (row.variants as Product['variants']) : [],
     featured: row.featured !== false,
     isActive: row.is_active !== false,

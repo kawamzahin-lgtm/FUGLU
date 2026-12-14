@@ -23,18 +23,35 @@ import {
   readCachedJson,
   writeCachedJson,
 } from './cacheHelper';
-import { dispatchTransactionalEmail } from './emailService';
+import { dispatchTransactionalEmail, isEmailServiceConfigured } from './emailService';
 import { handleMetaCapi } from './metaCapi';
+import {
+  getBkashConfigStatus,
+  handleBkashCallback,
+  initiateBkashSession,
+} from './payments/bkash';
+import {
+  getNagadConfigStatus,
+  handleNagadCallback,
+  initiateNagadSession,
+} from './payments/nagad';
+import {
+  getRocketConfigStatus,
+  handleRocketCallback,
+} from './payments/rocket';
+import { getPaymentIntegrationMode } from './payments/types';
 import { buildOrderInvoicePdfBytes } from './pdfInvoice';
 import {
   checkDistributedRateLimit,
   rateLimitExceededResponse,
 } from './rateLimit';
+import { dispatchTransactionalSms, getSmsConfigStatus } from './smsService';
 import {
   getSslCommerzConfigStatus,
   handleSslCommerzCallback,
   initiateSslCommerzSession,
 } from './sslcommerz';
+import { renderDynamicSeoHtml } from './seoHtml';
 import {
   calculateShippingFee,
   evaluatePromoCode,
@@ -294,10 +311,17 @@ export function validatePaymentSubmission(params: {
   customerEmail?: string;
   idempotencyKey?: string;
   sslcommerzConfigured?: boolean;
+  bkashConfigured?: boolean;
+  nagadConfigured?: boolean;
+  rocketConfigured?: boolean;
+  skipWalletRefCheck?: boolean;
   cmsPaymentConfig?: {
-    methods?: Record<string, { enabled?: boolean; apiConnectionStatus?: string }>;
+    methods?: Record<
+      string,
+      { enabled?: boolean; apiConnectionStatus?: string; integrationMode?: string }
+    >;
   };
-}): { ok: true } | { ok: false; error: string } {
+}): { ok: true } | { ok: false; error: string; status?: number } {
   const email = (params.customerEmail || '').trim();
   if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return { ok: false, error: 'Please provide a valid customer email address.' };
@@ -320,18 +344,48 @@ export function validatePaymentSubmission(params: {
     if (!gatewayReady) {
       return {
         ok: false,
+        status: 503,
         error:
           'Online card payment gateway is not configured yet. Please select Cash on Delivery or Mobile Wallet.',
       };
     }
   }
   if (method === 'bkash' || method === 'nagad' || method === 'rocket') {
-    const ref = (params.paymentReference || '').trim();
-    if (ref.length < 4) {
-      return {
-        ok: false,
-        error: 'Please enter your Transaction ID or sender number (at least 4 characters).',
-      };
+    const isMerchantApi = methodCfg?.integrationMode === 'merchant_api';
+    if (isMerchantApi) {
+      if (method === 'rocket') {
+        return {
+          ok: false,
+          status: 503,
+          error:
+            'DBBL Rocket Merchant API requires direct bank onboarding. Please switch Rocket to Manual TrxID or use another payment method.',
+        };
+      }
+      if (method === 'bkash' && params.bkashConfigured === false) {
+        return {
+          ok: false,
+          status: 503,
+          error: 'bKash Merchant API credentials are not configured on the server.',
+        };
+      }
+      if (method === 'nagad' && params.nagadConfigured === false) {
+        return {
+          ok: false,
+          status: 503,
+          error: 'Nagad Merchant PGW credentials are not configured on the server.',
+        };
+      }
+      return { ok: true };
+    }
+
+    if (!params.skipWalletRefCheck) {
+      const ref = (params.paymentReference || '').trim();
+      if (ref.length < 4) {
+        return {
+          ok: false,
+          error: 'Please enter your Transaction ID or sender number (at least 4 characters).',
+        };
+      }
     }
   }
   return { ok: true };
@@ -417,17 +471,22 @@ async function handleOrderPlace(
   }
 
   const sslczStatus = getSslCommerzConfigStatus(env);
+  const bkashStatus = getBkashConfigStatus(env);
+  const nagadStatus = getNagadConfigStatus(env);
+  const rocketStatus = getRocketConfigStatus(env);
+
   const basicPaymentValidation = validatePaymentSubmission({
     paymentMethod,
     paymentReference: body.paymentReference,
     customerEmail,
     idempotencyKey: body.idempotencyKey,
     sslcommerzConfigured: sslczStatus.configured,
+    skipWalletRefCheck: true,
   });
   if (!basicPaymentValidation.ok) {
     return Response.json(
       { error: basicPaymentValidation.error },
-      { status: 400, headers: NO_STORE_HEADERS }
+      { status: basicPaymentValidation.status || 400, headers: NO_STORE_HEADERS }
     );
   }
 
@@ -644,16 +703,28 @@ async function handleOrderPlace(
     customerEmail,
     idempotencyKey: body.idempotencyKey,
     sslcommerzConfigured: sslczStatus.configured,
+    bkashConfigured: bkashStatus.configured,
+    nagadConfigured: nagadStatus.configured,
+    rocketConfigured: rocketStatus.configured,
     cmsPaymentConfig: cmsVal.paymentConfig as {
-      methods?: Record<string, { enabled?: boolean; apiConnectionStatus?: string }>;
+      methods?: Record<
+        string,
+        { enabled?: boolean; apiConnectionStatus?: string; integrationMode?: string }
+      >;
     },
   });
   if (!cmsPaymentValidation.ok) {
     return Response.json(
       { error: cmsPaymentValidation.error },
-      { status: 400, headers: NO_STORE_HEADERS }
+      { status: cmsPaymentValidation.status || 400, headers: NO_STORE_HEADERS }
     );
   }
+
+  const walletIntegrationMode =
+    paymentMethod === 'bkash' || paymentMethod === 'nagad' || paymentMethod === 'rocket'
+      ? getPaymentIntegrationMode(cmsVal, paymentMethod)
+      : 'manual';
+
   const dhakaFee = Math.max(0, Number(cmsVal.dhakaDeliveryFee ?? 70));
   const outsideFee = Math.max(0, Number(cmsVal.outsideDhakaDeliveryFee ?? 130));
   const freeThreshold = Math.max(0, Number(cmsVal.freeShippingThreshold ?? 5000));
@@ -686,6 +757,10 @@ async function handleOrderPlace(
 
   const orderId = `ord-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const orderNumber = generateOrderNumber();
+  const isDirectWalletGateway =
+    (paymentMethod === 'bkash' || paymentMethod === 'nagad') &&
+    walletIntegrationMode === 'merchant_api';
+
   const paymentVerificationStatus =
     paymentMethod === 'cod'
       ? 'pending_cod'
@@ -693,7 +768,9 @@ async function handleOrderPlace(
         ? sslczStatus.configured
           ? 'awaiting_gateway'
           : 'gateway_not_integrated'
-        : 'manual_unverified';
+        : isDirectWalletGateway
+          ? 'awaiting_gateway'
+          : 'manual_unverified';
 
   const rpcRes = await supabaseServiceRpc<Record<string, unknown>>(
     'place_order_atomic',
@@ -742,15 +819,25 @@ async function handleOrderPlace(
 
   const appOrigin = (env.APP_URL || new URL(request.url).origin).replace(/\/+$/, '');
 
-  if (placedOrder.customerEmail && !rpcRes.data.duplicate) {
-    const emailTask = dispatchTransactionalEmail({
-      template: 'order_placed',
-      order: placedOrder,
-      appUrl: appOrigin,
-      env,
-    }).catch(() => undefined);
-    if (ctx?.waitUntil) ctx.waitUntil(emailTask);
-    else await emailTask;
+  if (!rpcRes.data.duplicate) {
+    const notifyTask = Promise.allSettled([
+      placedOrder.customerEmail
+        ? dispatchTransactionalEmail({
+            template: 'order_placed',
+            order: placedOrder,
+            appUrl: appOrigin,
+            env,
+          })
+        : Promise.resolve(null),
+      dispatchTransactionalSms({
+        template: 'order_placed',
+        order: placedOrder,
+        appUrl: appOrigin,
+        env,
+      }),
+    ]);
+    if (ctx?.waitUntil) ctx.waitUntil(notifyTask);
+    else await notifyTask;
   }
 
   logWorkerEvent('info', 'checkout_order_placed', {
@@ -787,6 +874,55 @@ async function handleOrderPlace(
     );
   }
 
+  if (paymentMethod === 'bkash' && walletIntegrationMode === 'merchant_api') {
+    const sessionRes = await initiateBkashSession({
+      order: placedOrder,
+      appOrigin,
+      env,
+    });
+    if (!sessionRes.ok) {
+      return Response.json(
+        { ok: false, error: sessionRes.error, order: placedOrder },
+        { status: sessionRes.status, headers: NO_STORE_HEADERS }
+      );
+    }
+    return Response.json(
+      {
+        ok: true,
+        order: placedOrder,
+        gatewayUrl: sessionRes.gatewayUrl,
+        paymentGateway: 'bkash',
+        tranId: sessionRes.tranId,
+      },
+      { status: rpcRes.data.duplicate ? 200 : 201, headers: NO_STORE_HEADERS }
+    );
+  }
+
+  if (paymentMethod === 'nagad' && walletIntegrationMode === 'merchant_api') {
+    const sessionRes = await initiateNagadSession({
+      order: placedOrder,
+      appOrigin,
+      clientIp: ip,
+      env,
+    });
+    if (!sessionRes.ok) {
+      return Response.json(
+        { ok: false, error: sessionRes.error, order: placedOrder },
+        { status: sessionRes.status, headers: NO_STORE_HEADERS }
+      );
+    }
+    return Response.json(
+      {
+        ok: true,
+        order: placedOrder,
+        gatewayUrl: sessionRes.gatewayUrl,
+        paymentGateway: 'nagad',
+        tranId: sessionRes.tranId,
+      },
+      { status: rpcRes.data.duplicate ? 200 : 201, headers: NO_STORE_HEADERS }
+    );
+  }
+
   return Response.json(
     { ok: true, order: placedOrder },
     { status: rpcRes.data.duplicate ? 200 : 201, headers: NO_STORE_HEADERS }
@@ -798,10 +934,12 @@ async function handleOrderInvoicePdf(request: Request, env: WorkerEnv): Promise<
   const body = (await request.json().catch(() => ({}))) as {
     orderNumber?: string;
     phone?: string;
+    lang?: string;
     mockOrder?: Order;
   };
   const orderNumber = (body.orderNumber || '').trim().toUpperCase();
   const phone = (body.phone || '').trim();
+  const lang = body.lang === 'bn' ? 'bn' : 'en';
 
   if (!/^FC-[0-9]{4}-[0-9]{4,8}$/.test(orderNumber)) {
     return Response.json(
@@ -885,7 +1023,7 @@ async function handleOrderInvoicePdf(request: Request, env: WorkerEnv): Promise<
     );
   }
 
-  const pdfBytes = buildOrderInvoicePdfBytes(verifiedOrder);
+  const pdfBytes = await buildOrderInvoicePdfBytes(verifiedOrder, undefined, { lang });
   return new Response(pdfBytes as unknown as BodyInit, {
     status: 200,
     headers: {
@@ -1014,12 +1152,21 @@ async function handleSupportTicketCreate(
 
   const customerName = (body.customerName || '').trim().slice(0, 120);
   const customerContact = (body.customerContact || '').trim().slice(0, 160);
-  const orderNumber = body.orderNumber ? body.orderNumber.trim().slice(0, 40) : null;
+  const orderNumber = body.orderNumber ? body.orderNumber.trim().toUpperCase().slice(0, 40) : null;
   const question = (body.question || '').trim().slice(0, 2000);
 
-  if (customerName.length < 2 || customerContact.length < 4 || question.length < 4) {
+  const isEmailContact = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerContact);
+  const isPhoneContact = customerContact.replace(/\D+/g, '').length >= 7;
+
+  if (customerName.length < 2 || (!isEmailContact && !isPhoneContact) || question.length < 4) {
     return Response.json(
-      { error: 'Please complete your name, contact details, and message.' },
+      { error: 'Please complete your name, valid phone/email contact, and message.' },
+      { status: 400, headers: NO_STORE_HEADERS }
+    );
+  }
+  if (orderNumber && !/^FC-[0-9]{4}-[0-9]{4,8}$/.test(orderNumber)) {
+    return Response.json(
+      { error: 'Order number must follow format FC-YYYY-NNNNN.' },
       { status: 400, headers: NO_STORE_HEADERS }
     );
   }
@@ -1257,8 +1404,16 @@ async function handleAdminPagedEndpoint(
   const parts = ['select=*', 'order=created_at.desc', `limit=${limit}`, `offset=${offset}`];
 
   if (resource === 'orders') {
+    const paymentVerification = (url.searchParams.get('paymentVerification') || '').trim();
     if (status && status !== 'all' && ['pending', 'confirmed', 'shipped', 'delivered', 'cancelled'].includes(status)) {
       parts.push(`status=eq.${encodeURIComponent(status)}`);
+    }
+    if (
+      paymentVerification &&
+      paymentVerification !== 'all' &&
+      ['pending_cod', 'manual_unverified', 'gateway_not_integrated', 'awaiting_gateway', 'verified', 'failed', 'refunded'].includes(paymentVerification)
+    ) {
+      parts.push(`payment_verification_status=eq.${encodeURIComponent(paymentVerification)}`);
     }
     if (search) {
       parts.push(
@@ -1281,6 +1436,11 @@ async function handleAdminPagedEndpoint(
 
   if (status && status !== 'all' && ['open', 'in_progress', 'resolved'].includes(status)) {
     parts.push(`status=eq.${encodeURIComponent(status)}`);
+  }
+  if (search) {
+    parts.push(
+      `or=(customer_name.ilike.*${encodeURIComponent(search)}*,customer_contact.ilike.*${encodeURIComponent(search)}*,order_number.ilike.*${encodeURIComponent(search)}*,question.ilike.*${encodeURIComponent(search)}*)`
+    );
   }
   const res = await supabaseRestSelectPaged('support_tickets', parts.join('&'), env, auth.user.accessToken);
   return Response.json({ ok: true, ...res, page, limit }, { status: 200, headers: NO_STORE_HEADERS });
@@ -1451,11 +1611,11 @@ export async function handleWorkerRequest(
         runtime: 'fuglu-cloudflare-worker',
         geminiModel: env.GEMINI_MODEL || 'gemini-4-hydrogen',
         sslcommerz: getSslCommerzConfigStatus(env),
-        emailConfigured: Boolean(
-          (env.RESEND_API_KEY || '').trim() ||
-            (env.POSTMARK_SERVER_TOKEN || '').trim() ||
-            (env.EMAIL_WEBHOOK_URL || '').trim()
-        ),
+        bkash: getBkashConfigStatus(env),
+        nagad: getNagadConfigStatus(env),
+        rocket: getRocketConfigStatus(env),
+        sms: getSmsConfigStatus(env),
+        emailConfigured: isEmailServiceConfigured(env),
       }),
       cors
     );
@@ -1481,6 +1641,18 @@ export async function handleWorkerRequest(
     ) {
       return attachCors(await handleSslCommerzCallback(request, action, env), cors);
     }
+  }
+
+  if (url.pathname === '/api/payments/bkash/callback' && (request.method === 'GET' || request.method === 'POST')) {
+    return attachCors(await handleBkashCallback(request, env), cors);
+  }
+
+  if (url.pathname === '/api/payments/nagad/callback' && (request.method === 'GET' || request.method === 'POST')) {
+    return attachCors(await handleNagadCallback(request, env), cors);
+  }
+
+  if (url.pathname === '/api/payments/rocket/callback' && (request.method === 'GET' || request.method === 'POST')) {
+    return attachCors(await handleRocketCallback(), cors);
   }
 
   if (url.pathname === '/api/orders/place' && request.method === 'POST') {
@@ -1679,23 +1851,54 @@ export async function handleWorkerRequest(
   ) {
     try {
       const assetRes = await env.ASSETS.fetch(request);
-      if (assetRes.status !== 404) {
-        return attachCors(assetRes, cors);
-      }
       const isReadMethod = request.method === 'GET' || request.method === 'HEAD';
       const isStaticAssetExt =
-        /\.(js|css|map|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|eot|json|xml|txt)$/i.test(
+        /\.(js|css|map|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|eot|json|xml|txt|mp4|webm)$/i.test(
           url.pathname
         );
-      if (isReadMethod && !isStaticAssetExt) {
-        const indexReq = new Request(new URL('/', request.url), {
-          method: request.method,
-          headers: request.headers,
-        });
-        const indexRes = await env.ASSETS.fetch(indexReq);
-        if (indexRes.status !== 404) {
-          return attachCors(indexRes, cors);
+      const isHtmlResponse = (assetRes.headers.get('Content-Type') || '')
+        .toLowerCase()
+        .includes('text/html');
+
+      if (isReadMethod && !isStaticAssetExt && (assetRes.status === 404 || isHtmlResponse)) {
+        let templateHtml: string | null = null;
+        if (assetRes.status === 200 && isHtmlResponse) {
+          templateHtml = await assetRes.text();
+        } else {
+          const indexReq = new Request(new URL('/', request.url), {
+            method: 'GET',
+            headers: request.headers,
+          });
+          const indexRes = await env.ASSETS.fetch(indexReq);
+          if (indexRes.status === 200) {
+            templateHtml = await indexRes.text();
+          }
         }
+
+        if (templateHtml !== null) {
+          const seoResult = await renderDynamicSeoHtml({
+            request,
+            templateHtml,
+            env,
+          });
+          const headers = new Headers(assetRes.headers);
+          headers.set('Content-Type', 'text/html; charset=utf-8');
+          headers.delete('Content-Length');
+          if (seoResult.statusCode === 404) {
+            headers.set('Cache-Control', 'no-store');
+          }
+          return attachCors(
+            new Response(request.method === 'HEAD' ? null : seoResult.html, {
+              status: seoResult.statusCode,
+              headers,
+            }),
+            cors
+          );
+        }
+      }
+
+      if (assetRes.status !== 404) {
+        return attachCors(assetRes, cors);
       }
     } catch {
       // Fallback to 404 if asset fetch fails

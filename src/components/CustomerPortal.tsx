@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { Download, Heart, LogOut, Package, Save, ShieldCheck, User as UserIcon } from 'lucide-react';
 import {
   formatBDT,
+  isValidBangladeshPhoneInput,
   resolveColorHex,
   type CustomerPublic,
   type Language,
@@ -71,6 +72,7 @@ export function CustomerPortal({
   const [editCity, setEditCity] = useState(customer?.defaultCity || 'Dhaka');
   const [editAddress, setEditAddress] = useState(customer?.defaultAddress || '');
   const [profileNotice, setProfileNotice] = useState('');
+  const [profileError, setProfileError] = useState('');
   const [savingProfile, setSavingProfile] = useState(false);
   const [downloadingOrderNum, setDownloadingOrderNum] = useState<string | null>(null);
   const [invoiceError, setInvoiceError] = useState('');
@@ -152,25 +154,45 @@ export function CustomerPortal({
   async function handleUpdateProfile(e: FormEvent) {
     e.preventDefault();
     if (!authUser || !customer) return;
-    setSavingProfile(true);
     setProfileNotice('');
+    setProfileError('');
+    const trimmedName = editName.trim();
+    const trimmedPhone = editPhone.trim();
+    if (trimmedName.length < 2) {
+      setProfileError(
+        lang === 'bn'
+          ? 'অনুগ্রহ করে কমপক্ষে ২ অক্ষরের নাম লিখুন।'
+          : 'Please enter a name with at least 2 characters.'
+      );
+      return;
+    }
+    if (trimmedPhone && !isValidBangladeshPhoneInput(trimmedPhone)) {
+      setProfileError(
+        lang === 'bn'
+          ? 'সঠিক ১১ ডিজিটের বাংলাদেশি মোবাইল নম্বর লিখুন (যেমন 017XXXXXXXX)।'
+          : 'Please enter a valid 11-digit Bangladesh mobile number (e.g. 017XXXXXXXX).'
+      );
+      return;
+    }
+
+    setSavingProfile(true);
     try {
       await updateCustomerProfile(authUser.uid, {
-        name: editName || customer.name,
-        phone: editPhone,
+        name: trimmedName,
+        phone: trimmedPhone,
         defaultCity: editCity,
         defaultAddress: editAddress,
       });
       onProfileUpdated({
         ...customer,
-        name: editName || customer.name,
-        phone: editPhone,
+        name: trimmedName,
+        phone: trimmedPhone,
         defaultCity: editCity,
         defaultAddress: editAddress,
       });
       setProfileNotice(lang === 'bn' ? 'প্রোফাইল তথ্য সংরক্ষিত হয়েছে।' : 'Profile details saved.');
     } catch (err) {
-      setProfileNotice(err instanceof Error ? err.message : 'Unable to save profile');
+      setProfileError(err instanceof Error ? err.message : 'Unable to save profile');
     } finally {
       setSavingProfile(false);
     }
@@ -266,6 +288,7 @@ export function CustomerPortal({
                 {lang === 'bn' ? 'ডেলিভারি প্রোফাইল ও ঠিকানা' : 'Saved Delivery Profile'}
               </h2>
               {profileNotice && <span className="text-xs text-[#8F6E2C] font-medium">{profileNotice}</span>}
+              {profileError && <span className="text-xs text-red-700 font-medium">{profileError}</span>}
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 text-sm">
               <div>
@@ -454,9 +477,23 @@ export function CustomerPortal({
                       ))}
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-[#11110F]/10 text-sm">
-                      <span className="text-xs text-[#5C574E] uppercase font-mono-num">
-                        {ord.paymentMethod} ({ord.paymentVerificationStatus || 'pending'})
-                      </span>
+                      <div className="flex flex-wrap items-center gap-2 text-xs font-mono-num">
+                        <span className="uppercase text-[#11110F] font-semibold">{ord.paymentMethod}</span>
+                        <span
+                          className={`px-2 py-0.5 rounded border text-[11px] uppercase ${
+                            ord.paymentVerificationStatus === 'verified'
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                              : ord.paymentVerificationStatus === 'refunded'
+                                ? 'bg-sky-50 text-sky-800 border-sky-200'
+                                : ord.paymentVerificationStatus === 'failed' ||
+                                    ord.paymentVerificationStatus === 'gateway_not_integrated'
+                                  ? 'bg-red-50 text-red-700 border-red-200'
+                                  : 'bg-amber-50 text-amber-800 border-amber-200'
+                          }`}
+                        >
+                          {ord.paymentVerificationStatus || 'pending_cod'}
+                        </span>
+                      </div>
                       <div className="flex items-center gap-3">
                         <button
                           type="button"
@@ -467,6 +504,7 @@ export function CustomerPortal({
                             void downloadOrderInvoicePdf({
                               orderNumber: ord.orderNumber,
                               phone: ord.customerPhone || customer.phone,
+                              lang,
                               mockOrder: ord,
                             })
                               .catch((err) =>

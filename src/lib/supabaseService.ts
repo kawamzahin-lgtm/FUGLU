@@ -9,11 +9,13 @@ import {
   type CmsVersionEntry,
   type CustomerPublic,
   type EmailLogRecord,
+  type GatewayHealthStatusMap,
   type Order,
   type OrderStatus,
   type OrderTrackingSummary,
   type PagedResult,
   type PaymentMethod,
+  type PaymentTransactionRecord,
   type PaymentVerificationStatus,
   type Product,
   type ProductColorOption,
@@ -23,6 +25,7 @@ import {
   type PromoValidationResult,
   type ShippingZone,
   type SiteCMSConfig,
+  type SmsLogRecord,
   type SupportTicket,
   type TrackingConfig,
 } from './commerce';
@@ -74,16 +77,6 @@ import {
   subscribeMockStore,
 } from './mockStore';
 import { evaluateFrontendMockAccess } from './mockAccess';
-
-function makeSafeId(prefix: string, raw?: string): string {
-  const clean = (raw || '')
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/(^-|-$)/g, '')
-    .slice(0, 64);
-  const suffix = Math.random().toString(36).slice(2, 8);
-  return clean ? `${prefix}-${clean}-${suffix}`.slice(0, 120) : `${prefix}-${Date.now()}-${suffix}`;
-}
 
 export function isLocalMockModeEnabled(): boolean {
   const metaEnv =
@@ -288,6 +281,7 @@ interface DbOrderRow {
   payment_gateway?: string | null;
   payment_tx_id?: string | null;
   paid_at?: string | null;
+  stock_restored_at?: string | null;
   status: OrderStatus;
   notes?: string | null;
   created_at?: string | null;
@@ -417,6 +411,7 @@ function mapOrderFromRow(row: DbOrderRow): Order {
     paymentGateway: row.payment_gateway || undefined,
     paymentTxId: row.payment_tx_id || undefined,
     paidAt: row.paid_at || undefined,
+    stockRestoredAt: row.stock_restored_at || undefined,
     status: row.status,
     notes: row.notes || undefined,
     createdAt: row.created_at || new Date().toISOString(),
@@ -1333,6 +1328,7 @@ export async function fetchAdminOrdersPage(params: {
   page: number;
   limit: number;
   status?: string;
+  paymentVerification?: string;
   search?: string;
   authToken?: string;
 }): Promise<PagedResult<Order>> {
@@ -1345,15 +1341,21 @@ export async function fetchAdminOrdersPage(params: {
       params.status && params.status !== 'all'
         ? all.filter((o) => o.status === params.status)
         : all;
+    const verifFiltered =
+      params.paymentVerification && params.paymentVerification !== 'all'
+        ? statusFiltered.filter(
+            (o) => (o.paymentVerificationStatus || 'pending_cod') === params.paymentVerification
+          )
+        : statusFiltered;
     const q = (params.search || '').trim().toLowerCase();
     const filtered = q
-      ? statusFiltered.filter(
+      ? verifFiltered.filter(
           (o) =>
             o.orderNumber.toLowerCase().includes(q) ||
             o.customerName.toLowerCase().includes(q) ||
             o.customerPhone.toLowerCase().includes(q)
         )
-      : statusFiltered;
+      : verifFiltered;
     const start = (page - 1) * limit;
     return {
       rows: filtered.slice(start, start + limit),
@@ -1371,6 +1373,9 @@ export async function fetchAdminOrdersPage(params: {
     limit: String(limit),
   });
   if (params.status && params.status !== 'all') qs.set('status', params.status);
+  if (params.paymentVerification && params.paymentVerification !== 'all') {
+    qs.set('paymentVerification', params.paymentVerification);
+  }
   if (params.search?.trim()) qs.set('search', params.search.trim());
 
   const res = await fetchJsonWithTimeout<{
@@ -1455,6 +1460,7 @@ export async function fetchAdminTicketsPage(params: {
   page: number;
   limit: number;
   status?: string;
+  search?: string;
   authToken?: string;
 }): Promise<PagedResult<SupportTicket>> {
   const page = Math.max(1, params.page);
@@ -1462,10 +1468,20 @@ export async function fetchAdminTicketsPage(params: {
 
   if (shouldUseMockMode()) {
     const all = getMockState().supportTickets;
-    const filtered =
+    const statusFiltered =
       params.status && params.status !== 'all'
         ? all.filter((t) => t.status === params.status)
         : all;
+    const q = (params.search || '').trim().toLowerCase();
+    const filtered = q
+      ? statusFiltered.filter(
+          (t) =>
+            t.customerName.toLowerCase().includes(q) ||
+            t.customerContact.toLowerCase().includes(q) ||
+            (t.orderNumber || '').toLowerCase().includes(q) ||
+            t.question.toLowerCase().includes(q)
+        )
+      : statusFiltered;
     const start = (page - 1) * limit;
     return {
       rows: filtered.slice(start, start + limit),
@@ -1480,6 +1496,7 @@ export async function fetchAdminTicketsPage(params: {
 
   const qs = new URLSearchParams({ page: String(page), limit: String(limit) });
   if (params.status && params.status !== 'all') qs.set('status', params.status);
+  if (params.search?.trim()) qs.set('search', params.search.trim());
 
   const res = await fetchJsonWithTimeout<{
     rows?: Record<string, unknown>[];
@@ -1884,15 +1901,14 @@ export async function updateOrderStatusInSupabase(params: {
   orderNumber: string;
   status?: OrderStatus;
   paymentVerificationStatus?: PaymentVerificationStatus;
-}): Promise<void> {
+}): Promise<{ stockRestored?: boolean }> {
   if (shouldUseMockMode()) {
-    mockUpdateOrderStatus(params);
-    return;
+    return mockUpdateOrderStatus(params);
   }
   const token = await getActiveBearerToken();
   if (!token) throw new Error('Admin authentication required.');
 
-  const res = await fetchJsonWithTimeout<{ ok?: boolean; error?: string }>(
+  const res = await fetchJsonWithTimeout<{ ok?: boolean; stockRestored?: boolean; error?: string }>(
     '/api/admin/orders/status',
     {
       method: 'POST',
@@ -1905,14 +1921,16 @@ export async function updateOrderStatusInSupabase(params: {
     12000
   );
   if (!res.ok) throw new Error(res.data.error || 'Failed to update order status.');
+  return { stockRestored: Boolean(res.data.stockRestored) };
 }
 
 export async function updateSupportTicketStatusInSupabase(
   ticketId: string,
-  status: SupportTicket['status']
+  status?: SupportTicket['status'],
+  agentReplySummary?: string
 ): Promise<void> {
   if (shouldUseMockMode()) {
-    mockUpdateTicketStatus(ticketId, status);
+    mockUpdateTicketStatus(ticketId, status, agentReplySummary);
     return;
   }
   const token = await getActiveBearerToken();
@@ -1926,7 +1944,11 @@ export async function updateSupportTicketStatusInSupabase(
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ ticketId, status }),
+      body: JSON.stringify({
+        ticketId,
+        ...(status ? { status } : {}),
+        ...(typeof agentReplySummary === 'string' ? { agentReplySummary } : {}),
+      }),
     },
     12000
   );
@@ -1988,17 +2010,22 @@ export async function downloadOrderInvoicePdf(params: {
   phone?: string;
   mockOrder?: Order;
   isAdmin?: boolean;
+  lang?: 'bn' | 'en';
 }): Promise<void> {
   const cleanNum = params.orderNumber.trim().toUpperCase();
+  const lang = params.lang === 'en' ? 'en' : 'bn';
   const token = await getActiveBearerToken();
 
   let res: Response;
   if (params.isAdmin && !shouldUseMockMode()) {
     if (!token) throw new Error('Admin authentication required.');
-    res = await fetch(`/api/admin/orders/${encodeURIComponent(cleanNum)}/invoice`, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    res = await fetch(
+      `/api/admin/orders/${encodeURIComponent(cleanNum)}/invoice?lang=${encodeURIComponent(lang)}`,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+      }
+    );
   } else {
     res = await fetch('/api/orders/invoice', {
       method: 'POST',
@@ -2009,6 +2036,7 @@ export async function downloadOrderInvoicePdf(params: {
       body: JSON.stringify({
         orderNumber: cleanNum,
         phone: params.phone,
+        lang,
         mockOrder:
           params.mockOrder ||
           (shouldUseMockMode()
@@ -2046,16 +2074,190 @@ export async function fetchAdminEmailLogs(limit = 30): Promise<EmailLogRecord[]>
   return res.ok && Array.isArray(res.data.logs) ? res.data.logs : [];
 }
 
-export async function fetchGatewayHealthStatus(): Promise<{
-  geminiModel?: string;
-  sslcommerz?: { configured: boolean; sandbox: boolean; baseUrl: string };
-  emailConfigured?: boolean;
-} | null> {
+export async function fetchAdminSmsLogs(limit = 30): Promise<SmsLogRecord[]> {
+  if (shouldUseMockMode()) return [];
+  const token = await getActiveBearerToken();
+  if (!token) return [];
+  const res = await fetchJsonWithTimeout<{ ok?: boolean; logs?: SmsLogRecord[] }>(
+    `/api/admin/sms-logs?limit=${encodeURIComponent(String(limit))}`,
+    { headers: { Authorization: `Bearer ${token}` } },
+    10000
+  );
+  return res.ok && Array.isArray(res.data.logs) ? res.data.logs : [];
+}
+
+export async function fetchAdminPaymentTransactions(params?: {
+  gateway?: string;
+  orderNumber?: string;
+  limit?: number;
+}): Promise<PaymentTransactionRecord[]> {
+  if (shouldUseMockMode()) return [];
+  const token = await getActiveBearerToken();
+  if (!token) throw new Error('Admin authentication required.');
+  const qs = new URLSearchParams();
+  if (params?.limit) qs.set('limit', String(params.limit));
+  if (params?.gateway && params.gateway !== 'all') qs.set('gateway', params.gateway);
+  if (params?.orderNumber?.trim()) qs.set('orderNumber', params.orderNumber.trim().toUpperCase());
+  const query = qs.toString() ? `?${qs.toString()}` : '';
   const res = await fetchJsonWithTimeout<{
-    geminiModel?: string;
-    sslcommerz?: { configured: boolean; sandbox: boolean; baseUrl: string };
-    emailConfigured?: boolean;
-  }>('/api/health', {}, 6000).catch(() => null);
+    ok?: boolean;
+    transactions?: PaymentTransactionRecord[];
+    error?: string;
+  }>(
+    `/api/admin/payments/transactions${query}`,
+    { headers: { Authorization: `Bearer ${token}` } },
+    12000
+  );
+  if (!res.ok) throw new Error(res.data.error || 'Failed to load gateway transactions.');
+  return Array.isArray(res.data.transactions) ? res.data.transactions : [];
+}
+
+export async function reconcileAdminPaymentTransaction(
+  tranId: string,
+  expireAbandoned = false
+): Promise<{
+  ok: boolean;
+  outcome?: string;
+  message?: string;
+  stockRestored?: boolean;
+}> {
+  const token = await getActiveBearerToken();
+  if (!token) throw new Error('Admin authentication required.');
+  const res = await fetchJsonWithTimeout<{
+    ok?: boolean;
+    outcome?: string;
+    message?: string;
+    stockRestored?: boolean;
+    error?: string;
+  }>(
+    '/api/admin/payments/verify',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ tranId, expireAbandoned }),
+    },
+    15000
+  );
+  if (!res.ok) throw new Error(res.data.error || 'Failed to reconcile gateway transaction.');
+  return {
+    ok: true,
+    outcome: res.data.outcome,
+    message: res.data.message,
+    stockRestored: Boolean(res.data.stockRestored),
+  };
+}
+
+export async function initiateAdminGatewayRefund(params: {
+  orderNumber?: string;
+  gateway?: string;
+  amountBDT?: number;
+  reason?: string;
+  refundRefId?: string;
+}): Promise<{
+  ok: boolean;
+  refundRefId?: string;
+  refundStatus?: string;
+  message?: string;
+}> {
+  const token = await getActiveBearerToken();
+  if (!token) throw new Error('Admin authentication required.');
+  const res = await fetchJsonWithTimeout<{
+    ok?: boolean;
+    refundRefId?: string;
+    refundStatus?: string;
+    message?: string;
+    error?: string;
+  }>(
+    '/api/admin/payments/refund',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(params),
+    },
+    20000
+  );
+  if (!res.ok) throw new Error(res.data.error || 'Failed to process gateway refund.');
+  return {
+    ok: true,
+    refundRefId: res.data.refundRefId,
+    refundStatus: res.data.refundStatus,
+    message: res.data.message,
+  };
+}
+
+export async function updateAdminCustomerProfile(
+  uid: string,
+  patch: {
+    name: string;
+    phone: string;
+    email?: string;
+    defaultAddress: string;
+    defaultCity: string;
+  }
+): Promise<CustomerPublic> {
+  if (shouldUseMockMode()) {
+    const updated = mockUpdateCustomer(uid, patch);
+    if (!updated) throw new Error('Customer record not found.');
+    return updated;
+  }
+  const token = await getActiveBearerToken();
+  if (!token) throw new Error('Admin authentication required.');
+  const res = await fetchJsonWithTimeout<{
+    ok?: boolean;
+    customer?: Record<string, unknown>;
+    error?: string;
+  }>(
+    `/api/admin/customers/${encodeURIComponent(uid)}`,
+    {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(patch),
+    },
+    12000
+  );
+  if (!res.ok || !res.data.customer) {
+    throw new Error(res.data.error || 'Failed to update customer profile.');
+  }
+  return mapCustomerFromRow(res.data.customer);
+}
+
+export async function fetchAdminCustomerOrders(uid: string): Promise<Order[]> {
+  if (shouldUseMockMode()) {
+    const m = getMockState();
+    const cust = m.customers.find((c) => c.uid === uid || c.id === uid);
+    const phone = cust?.phone ? normalizePhoneDigits(cust.phone) : '';
+    return m.orders.filter(
+      (o) => o.customerUid === uid || (phone && normalizePhoneDigits(o.customerPhone) === phone)
+    );
+  }
+  const token = await getActiveBearerToken();
+  if (!token) throw new Error('Admin authentication required.');
+  const res = await fetchJsonWithTimeout<{
+    ok?: boolean;
+    rows?: DbOrderRow[];
+    error?: string;
+  }>(
+    `/api/admin/customers/${encodeURIComponent(uid)}/orders`,
+    { headers: { Authorization: `Bearer ${token}` } },
+    12000
+  );
+  if (!res.ok) throw new Error(res.data.error || 'Failed to load customer orders.');
+  return (res.data.rows || []).map(mapOrderFromRow);
+}
+
+export async function fetchGatewayHealthStatus(): Promise<GatewayHealthStatusMap | null> {
+  const res = await fetchJsonWithTimeout<GatewayHealthStatusMap>('/api/health', {}, 6000).catch(
+    () => null
+  );
   return res?.ok ? res.data : null;
 }
 

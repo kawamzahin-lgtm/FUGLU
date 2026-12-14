@@ -3,6 +3,7 @@ import {
   fetchWithTimeout,
   hasSupabaseServiceRole,
   logWorkerEvent,
+  supabaseRestGetOne,
   supabaseRestUpsert,
   type WorkerEnv,
 } from './supabaseAuth';
@@ -10,6 +11,8 @@ import {
 export type EmailTemplateKey =
   | 'order_placed'
   | 'payment_confirmed'
+  | 'payment_failed'
+  | 'payment_refunded'
   | 'order_confirmed'
   | 'order_shipped'
   | 'order_delivered'
@@ -21,6 +24,7 @@ export interface EmailDispatchResult {
   provider: string;
   providerMessageId?: string;
   attempts: number;
+  deduplicated?: boolean;
   error?: string;
 }
 
@@ -42,35 +46,64 @@ export function renderOrderEmailTemplate(params: {
     ? `${appUrl.replace(/\/+$/, '')}/track?order=${encodeURIComponent(order.orderNumber)}`
     : `/track?order=${encodeURIComponent(order.orderNumber)}`;
 
-  const headingMap: Record<EmailTemplateKey, { subject: string; headline: string; intro: string }> = {
+  const headingMap: Record<
+    EmailTemplateKey,
+    { subject: string; headlineBn: string; headline: string; introBn: string; intro: string }
+  > = {
     order_placed: {
       subject: `Order Received — ${order.orderNumber} | FUGLU COLLECTION`,
+      headlineBn: 'ফুগলু কালেকশনে আপনার অর্ডার গৃহীত হয়েছে',
       headline: 'Thank you for your order at FUGLU COLLECTION',
+      introBn: 'আমরা আপনার অর্ডারটি গ্রহণ করেছি এবং আপনার পছন্দের পোশাক/পণ্য সংরক্ষণ করেছি।',
       intro: 'We have received your order request and reserved your pieces in our boutique.',
     },
     payment_confirmed: {
       subject: `Payment Confirmed — ${order.orderNumber} | FUGLU COLLECTION`,
+      headlineBn: 'আপনার অনলাইন পেমেন্ট সফলভাবে নিশ্চিত হয়েছে',
       headline: 'Your online payment is confirmed',
+      introBn: `অর্ডার ${order.orderNumber}-এর পেমেন্ট যাচাই সম্পন্ন হয়েছে।`,
       intro: `Payment for order ${order.orderNumber} has been verified (${order.paymentTxId || order.paymentReference || 'Gateway verified'}).`,
+    },
+    payment_failed: {
+      subject: `Payment Unsuccessful — ${order.orderNumber} | FUGLU COLLECTION`,
+      headlineBn: 'অনলাইন পেমেন্ট সম্পন্ন হয়নি',
+      headline: 'Your online payment was not completed',
+      introBn: `অর্ডার ${order.orderNumber}-এর পেমেন্ট ব্যর্থ বা বাতিল হয়েছে এবং স্টক মুক্ত করা হয়েছে।`,
+      intro: `The online payment attempt for order ${order.orderNumber} failed or was cancelled. Any reserved stock has been released.`,
+    },
+    payment_refunded: {
+      subject: `Payment Refunded — ${order.orderNumber} | FUGLU COLLECTION`,
+      headlineBn: 'আপনার অর্ডারের রিফান্ড প্রক্রিয়া সম্পন্ন হয়েছে',
+      headline: 'Your payment refund has been processed',
+      introBn: `অর্ডার ${order.orderNumber}-এর রিফান্ড অনুমোদিত ও প্রক্রিয়াকরণ করা হয়েছে।`,
+      intro: `A refund for order ${order.orderNumber} (${order.paymentTxId || order.paymentReference || 'Gateway Ref'}) has been initiated to your original payment method.`,
     },
     order_confirmed: {
       subject: `Order Confirmed — ${order.orderNumber} | FUGLU COLLECTION`,
+      headlineBn: 'আপনার অর্ডারটি নিশ্চিত করা হয়েছে',
       headline: 'Your order is confirmed for dispatch preparation',
+      introBn: 'আমাদের আতেলিয়ের টিম আপনার অর্ডারটি যাচাই ও নিশ্চিত করেছে।',
       intro: 'Our atelier team has verified and confirmed your order.',
     },
     order_shipped: {
       subject: `Order Shipped — ${order.orderNumber} | FUGLU COLLECTION`,
+      headlineBn: 'আপনার পার্সেল কুরিয়ারে পাঠানো হয়েছে',
       headline: 'Your FUGLU COLLECTION parcel is on the way',
+      introBn: `আপনার অর্ডার ${order.city}-এর উদ্দেশ্যে পাঠানো হয়েছে।`,
       intro: `Your order is dispatched toward ${order.city}. Please keep your phone reachable for the courier.`,
     },
     order_delivered: {
       subject: `Order Delivered — ${order.orderNumber} | FUGLU COLLECTION`,
+      headlineBn: 'আপনার অর্ডারটি ডেলিভারি সম্পন্ন হয়েছে',
       headline: 'Your order has been delivered',
+      introBn: 'ফুগলু কালেকশনের সাথে থাকার জন্য ধন্যবাদ। ৩ দিনের মধ্যে এক্সচেঞ্জ সুবিধা প্রযোজ্য।',
       intro: 'We hope you love your curated FUGLU COLLECTION pieces. Unused items are eligible for our 3-day exchange policy.',
     },
     order_cancelled: {
       subject: `Order Cancelled — ${order.orderNumber} | FUGLU COLLECTION`,
+      headlineBn: 'অর্ডার বাতিল সংক্রান্ত বিজ্ঞপ্তি',
       headline: 'Order cancellation notice',
+      introBn: `অর্ডার ${order.orderNumber} বাতিল হিসেবে চিহ্নিত করা হয়েছে।`,
       intro: `Order ${order.orderNumber} has been marked as cancelled. Please reply to our concierge desk if you have any questions.`,
     },
   };
@@ -99,26 +132,30 @@ export function renderOrderEmailTemplate(params: {
         <div style="font-size:12px;color:#E5DFD3;margin-top:4px;">Elegance in Every Thread · Order ${escapeEmailHtml(order.orderNumber)}</div>
       </div>
       <div style="padding:24px;font-family:sans-serif;font-size:14px;line-height:1.6;">
+        <div style="font-size:13px;color:#8F6E2C;font-weight:bold;margin-bottom:4px;">${escapeEmailHtml(meta.headlineBn)}</div>
         <h2 style="margin-top:0;font-family:Georgia,serif;color:#11110F;">${escapeEmailHtml(meta.headline)}</h2>
-        <p>${escapeEmailHtml(meta.intro)}</p>
+        <p style="margin-bottom:6px;color:#3E3A32;">${escapeEmailHtml(meta.introBn)}</p>
+        <p style="margin-top:0;">${escapeEmailHtml(meta.intro)}</p>
         <p><strong>Customer:</strong> ${escapeEmailHtml(order.customerName)}<br/>
         <strong>Delivery:</strong> ${escapeEmailHtml(order.address)}, ${escapeEmailHtml(order.city)}<br/>
         <strong>Payment:</strong> ${escapeEmailHtml(order.paymentMethod.toUpperCase())} (${escapeEmailHtml(order.paymentVerificationStatus || 'pending_cod')})</p>
         <table style="width:100%;border-collapse:collapse;margin:16px 0;font-size:13px;">
           ${itemRowsHtml}
           <tr>
-            <td style="padding:10px 0;font-weight:bold;">Total (incl. delivery BDT ${Math.round(order.deliveryFeeBDT)})</td>
+            <td style="padding:10px 0;font-weight:bold;">Total / সর্বমোট (incl. delivery BDT ${Math.round(order.deliveryFeeBDT)})</td>
             <td style="padding:10px 0;text-align:right;font-weight:bold;font-family:monospace;">BDT ${Math.round(order.totalBDT).toLocaleString('en-US')}</td>
           </tr>
         </table>
-        <p><a href="${escapeEmailHtml(trackUrl)}" style="display:inline-block;background:#11110F;color:#C8A45D;text-decoration:none;padding:10px 18px;border-radius:6px;font-weight:bold;">Track Order</a></p>
+        <p><a href="${escapeEmailHtml(trackUrl)}" style="display:inline-block;background:#11110F;color:#C8A45D;text-decoration:none;padding:10px 18px;border-radius:6px;font-weight:bold;">অর্ডার ট্র্যাক করুন · Track Order</a></p>
       </div>
     </div>
   </body>
 </html>`;
 
-  const text = `${meta.headline}
+  const text = `${meta.headlineBn}
+${meta.headline}
 
+${meta.introBn}
 ${meta.intro}
 
 Order #: ${order.orderNumber}
@@ -145,6 +182,10 @@ function detectConfiguredProvider(env: WorkerEnv): 'resend' | 'postmark' | 'webh
   return 'unconfigured';
 }
 
+export function isEmailServiceConfigured(env: WorkerEnv): boolean {
+  return detectConfiguredProvider(env) !== 'unconfigured';
+}
+
 async function logEmailAttempt(params: {
   orderNumber?: string;
   template: EmailTemplateKey;
@@ -163,7 +204,7 @@ async function logEmailAttempt(params: {
       provider: params.result.provider,
       status: params.result.status,
       provider_message_id: params.result.providerMessageId || null,
-      attempts: params.result.attempts,
+      attempts: Math.max(1, params.result.attempts),
       last_error: params.result.error ? params.result.error.slice(0, 500) : null,
       created_at: new Date().toISOString(),
     },
@@ -186,6 +227,26 @@ export async function dispatchTransactionalEmail(params: {
       provider: 'no_recipient',
       attempts: 0,
     };
+  }
+
+  // Idempotent duplicate send guard
+  if (hasSupabaseServiceRole(params.env) && params.order.orderNumber) {
+    const existing = await supabaseRestGetOne(
+      'email_logs',
+      `order_number=eq.${encodeURIComponent(params.order.orderNumber)}&template=eq.${encodeURIComponent(params.template)}&status=eq.sent`,
+      params.env
+    ).catch(() => null);
+    if (existing) {
+      return {
+        delivered: true,
+        status: 'sent',
+        provider: String(existing.provider || 'deduplicated'),
+        providerMessageId:
+          typeof existing.provider_message_id === 'string' ? existing.provider_message_id : undefined,
+        attempts: 0,
+        deduplicated: true,
+      };
+    }
   }
 
   const provider = detectConfiguredProvider(params.env);

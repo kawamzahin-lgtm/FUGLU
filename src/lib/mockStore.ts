@@ -7,7 +7,9 @@ import {
   calculateCartTotals,
   evaluatePromoCode,
   getProductColorOptions,
+  isAllowedOrderStatusTransition,
   isCosmeticsCategory,
+  isSafeMediaUrl,
   resolveColorHex,
   type AdminAccountRecord,
   type AdminRole,
@@ -810,7 +812,7 @@ export function mockUpsertCustomer(params: {
 
 export function mockUpdateCustomer(
   uid: string,
-  patch: { name: string; phone: string; defaultAddress: string; defaultCity: string }
+  patch: { name: string; phone: string; email?: string; defaultAddress: string; defaultCity: string }
 ): CustomerPublic | null {
   const state = readPersistedState();
   let updated: CustomerPublic | null = null;
@@ -820,6 +822,9 @@ export function mockUpdateCustomer(
       ...c,
       name: patch.name.trim().slice(0, 120) || c.name,
       phone: patch.phone.trim().slice(0, 32),
+      ...(typeof patch.email === 'string' && patch.email.trim()
+        ? { email: patch.email.trim().slice(0, 160) }
+        : {}),
       defaultAddress: patch.defaultAddress.trim().slice(0, 400),
       defaultCity: patch.defaultCity.trim().slice(0, 80) || 'Dhaka',
     };
@@ -887,6 +892,10 @@ export function mockSaveCategory(cat: Omit<Category, 'id'> & { id?: string }): C
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/(^-|-$)/g, '') || id;
 
+  if (state.categories.some((c) => c.slug.toLowerCase() === slug.toLowerCase() && c.id !== id)) {
+    throw new Error(`Category slug "${slug}" is already in use by another category.`);
+  }
+
   const saved: Category = {
     id,
     slug,
@@ -938,6 +947,13 @@ export function mockSaveProduct(prod: Omit<Product, 'id'> & { id?: string }): Pr
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/(^-|-$)/g, '') || id;
+
+  if (state.products.some((p) => p.slug.toLowerCase() === slug.toLowerCase() && p.id !== id)) {
+    throw new Error(`Product slug "${slug}" is already in use by another product.`);
+  }
+  if (prod.promoVideoUrl && !isSafeMediaUrl(prod.promoVideoUrl)) {
+    throw new Error('Invalid product video URL. Use an uploaded MP4/WebM or valid HTTPS URL.');
+  }
 
   const variants =
     Array.isArray(prod.variants) && prod.variants.length > 0
@@ -1036,40 +1052,103 @@ export function mockUpdateOrderStatus(params: {
   orderNumber: string;
   status?: OrderStatus;
   paymentVerificationStatus?: PaymentVerificationStatus;
-}): void {
+}): { stockRestored: boolean } {
   const state = readPersistedState();
+  const target = state.orders.find(
+    (o) => o.id === params.orderId || o.orderNumber.toUpperCase() === params.orderNumber.toUpperCase()
+  );
+  if (!target) {
+    throw new Error('Order not found.');
+  }
+
+  const nextStatus = params.status || target.status;
+  if (!isAllowedOrderStatusTransition(target.status, nextStatus)) {
+    throw new Error(`Cannot transition order from "${target.status}" to "${nextStatus}".`);
+  }
+
+  const nextVerif = params.paymentVerificationStatus || target.paymentVerificationStatus;
+  const shouldRestore =
+    (nextStatus === 'cancelled' || nextVerif === 'refunded') && !target.stockRestoredAt;
+  const nowIso = new Date().toISOString();
+
+  let nextProducts = state.products;
+  let nextPromoCodes = state.promoCodes;
+
+  if (shouldRestore) {
+    const qtyByKey = new Map<string, number>();
+    for (const item of target.items || []) {
+      const k = `${item.productId}::${item.variantId}`;
+      qtyByKey.set(k, (qtyByKey.get(k) || 0) + Math.max(1, item.quantity || 1));
+    }
+
+    nextProducts = state.products.map((prod) => {
+      const matchingVariants = prod.variants.map((v) => {
+        const restoreQty = qtyByKey.get(`${prod.id}::${v.id}`) || 0;
+        return restoreQty > 0 ? { ...v, stock: Math.max(0, v.stock) + restoreQty } : v;
+      });
+      return { ...prod, variants: matchingVariants };
+    });
+
+    if (target.promoCode) {
+      const cleanPromo = target.promoCode.trim().toUpperCase();
+      nextPromoCodes = state.promoCodes.map((pc) =>
+        pc.code.toUpperCase() === cleanPromo
+          ? { ...pc, usedCount: Math.max(0, pc.usedCount - 1) }
+          : pc
+      );
+    }
+  }
+
   const orders = state.orders.map((o) => {
-    if (o.id !== params.orderId) return o;
+    if (o.id !== target.id) return o;
     return {
       ...o,
-      ...(params.status ? { status: params.status } : {}),
-      ...(params.paymentVerificationStatus
-        ? { paymentVerificationStatus: params.paymentVerificationStatus }
-        : {}),
+      status: nextStatus,
+      ...(nextVerif ? { paymentVerificationStatus: nextVerif } : {}),
+      ...(nextVerif === 'verified' && !o.paidAt ? { paidAt: nowIso } : {}),
+      ...(shouldRestore ? { stockRestoredAt: nowIso } : {}),
     };
   });
 
-  const existingSummary = state.orderTracking[params.orderNumber];
+  const existingSummary = state.orderTracking[target.orderNumber];
   const nextTracking = existingSummary
     ? {
         ...state.orderTracking,
-        [params.orderNumber]: {
+        [target.orderNumber]: {
           ...existingSummary,
-          ...(params.status ? { status: params.status } : {}),
-          ...(params.paymentVerificationStatus
-            ? { paymentVerificationStatus: params.paymentVerificationStatus }
-            : {}),
+          status: nextStatus,
+          ...(nextVerif ? { paymentVerificationStatus: nextVerif } : {}),
         },
       }
     : state.orderTracking;
 
-  writePersistedState({ ...state, orders, orderTracking: nextTracking });
+  writePersistedState({
+    ...state,
+    products: nextProducts,
+    promoCodes: nextPromoCodes,
+    orders,
+    orderTracking: nextTracking,
+  });
+
+  return { stockRestored: shouldRestore };
 }
 
-export function mockUpdateTicketStatus(ticketId: string, status: SupportTicket['status']): void {
+export function mockUpdateTicketStatus(
+  ticketId: string,
+  status?: SupportTicket['status'],
+  agentReplySummary?: string
+): void {
   const state = readPersistedState();
   const supportTickets = state.supportTickets.map((t) =>
-    t.id === ticketId ? { ...t, status } : t
+    t.id === ticketId
+      ? {
+          ...t,
+          ...(status ? { status } : {}),
+          ...(typeof agentReplySummary === 'string'
+            ? { agentReplySummary: agentReplySummary.trim().slice(0, 2000) || undefined }
+            : {}),
+        }
+      : t
   );
   writePersistedState({ ...state, supportTickets });
 }
@@ -1082,6 +1161,10 @@ export function mockSavePromo(promo: Omit<PromoPage, 'id'> & { id?: string }): P
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/(^-|-$)/g, '') || id;
+
+  if (state.promoPages.some((p) => p.slug.toLowerCase() === slug.toLowerCase() && p.id !== id)) {
+    throw new Error(`Promo slug "${slug}" is already used by another campaign.`);
+  }
 
   const saved: PromoPage = {
     ...promo,

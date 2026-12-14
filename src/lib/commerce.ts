@@ -284,9 +284,22 @@ export interface Order {
   paymentGateway?: string;
   paymentTxId?: string;
   paidAt?: string;
+  stockRestoredAt?: string;
   status: OrderStatus;
   notes?: string;
   createdAt: string;
+}
+
+export const ALLOWED_ORDER_TRANSITIONS: Record<OrderStatus, readonly OrderStatus[]> = {
+  pending: ['pending', 'confirmed', 'shipped', 'cancelled'],
+  confirmed: ['confirmed', 'shipped', 'delivered', 'cancelled'],
+  shipped: ['shipped', 'delivered', 'cancelled'],
+  delivered: ['delivered'],
+  cancelled: ['cancelled'],
+};
+
+export function isAllowedOrderStatusTransition(from: OrderStatus, to: OrderStatus): boolean {
+  return ALLOWED_ORDER_TRANSITIONS[from]?.includes(to) ?? false;
 }
 
 export interface EmailLogRecord {
@@ -300,6 +313,61 @@ export interface EmailLogRecord {
   attempts: number;
   lastError?: string;
   createdAt: string;
+}
+
+export interface SmsLogRecord {
+  id: string;
+  orderNumber?: string;
+  template: string;
+  recipientPhone: string;
+  provider: string;
+  status: 'sent' | 'failed' | 'not_configured';
+  providerMessageId?: string;
+  attempts: number;
+  lastError?: string;
+  createdAt: string;
+}
+
+export interface PaymentTransactionRecord {
+  id: string;
+  orderId: string;
+  orderNumber: string;
+  gateway: 'sslcommerz' | 'bkash' | 'nagad' | 'rocket' | string;
+  tranId: string;
+  valId?: string;
+  bankTranId?: string;
+  gatewayTxId?: string;
+  amountBDT: number;
+  currency: string;
+  status:
+    | 'initiated'
+    | 'validated'
+    | 'failed'
+    | 'cancelled'
+    | 'expired'
+    | 'refund_pending'
+    | 'refunded'
+    | 'amount_mismatch'
+    | 'currency_mismatch'
+    | string;
+  refundRefId?: string;
+  refundAmountBDT?: number;
+  refundStatus?: string;
+  refundReason?: string;
+  refundedAt?: string;
+  expiresAt?: string;
+  verifiedAt?: string;
+  createdAt: string;
+}
+
+export interface GatewayHealthStatusMap {
+  geminiModel?: string;
+  sslcommerz?: { configured: boolean; sandbox: boolean; baseUrl: string };
+  bkash?: { configured: boolean; sandbox: boolean; baseUrl: string };
+  nagad?: { configured: boolean; sandbox: boolean; baseUrl: string };
+  rocket?: { configured: boolean; integrationBlockedReason?: string };
+  sms?: { configured: boolean; provider: string };
+  emailConfigured?: boolean;
 }
 
 export interface MediaAssetRecord {
@@ -771,10 +839,6 @@ export function isCosmeticsCategory(categoryId?: string, categories?: Category[]
   return false;
 }
 
-export function supportsColorVariants(categoryId?: string, categories?: Category[]): boolean {
-  return !isCosmeticsCategory(categoryId, categories);
-}
-
 export function getProductColorOptions(
   product: Pick<Product, 'categoryId' | 'colors' | 'colorOptions' | 'variants' | 'images'>,
   categories?: Category[]
@@ -902,4 +966,54 @@ export function findBestVariantForColor(
 
 export function formatCartItemKey(productId: string, variantId: string, color?: string): string {
   return `${productId}__${variantId}__${(color || '').trim().toLowerCase()}`;
+}
+
+export function isValidBangladeshPhoneInput(rawPhone: string): boolean {
+  const digits = (rawPhone || '').replace(/\D+/g, '');
+  if (!digits) return false;
+  if (/^8801[3-9][0-9]{8}$/.test(digits)) return true;
+  if (/^01[3-9][0-9]{8}$/.test(digits)) return true;
+  if (/^1[3-9][0-9]{8}$/.test(digits)) return true;
+  return false;
+}
+
+export function buildWhatsAppUrl(rawPhone: string, prefillMessage?: string): string | null {
+  let digits = (rawPhone || '').replace(/\D+/g, '');
+  if (!digits || digits.length < 10) return null;
+  if (digits.startsWith('01') && digits.length === 11) {
+    digits = `88${digits}`;
+  } else if (digits.startsWith('1') && digits.length === 10) {
+    digits = `880${digits}`;
+  } else if (digits.startsWith('00')) {
+    digits = digits.slice(2);
+  }
+  if (!/^[1-9][0-9]{9,14}$/.test(digits)) return null;
+  const msg = (prefillMessage || '').trim().slice(0, 500);
+  return msg
+    ? `https://wa.me/${digits}?text=${encodeURIComponent(msg)}`
+    : `https://wa.me/${digits}`;
+}
+
+export function buildMessengerUrl(rawHandleOrUrl: string): string | null {
+  const trimmed = (rawHandleOrUrl || '').trim();
+  if (!trimmed) return null;
+
+  let handle = trimmed;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const host = parsed.hostname.toLowerCase();
+      if (host === 'm.me' || host === 'www.m.me' || host.endsWith('facebook.com')) {
+        handle = parsed.pathname.replace(/^\/+|\/+$/g, '').split('/')[0] || '';
+      } else {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  handle = handle.replace(/^@+/, '').trim();
+  if (!/^[a-zA-Z0-9._-]{2,80}$/.test(handle)) return null;
+  return `https://m.me/${encodeURIComponent(handle)}`;
 }

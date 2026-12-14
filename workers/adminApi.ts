@@ -1,5 +1,7 @@
 import {
+  isAllowedOrderStatusTransition,
   isCosmeticsCategory,
+  isSafeMediaUrl,
   type AgentPlatformConfig,
   type Category,
   type Order,
@@ -15,7 +17,14 @@ import {
 import { purgeStorefrontCaches } from './cacheHelper';
 import { dispatchTransactionalEmail, type EmailTemplateKey } from './emailService';
 import { handleAdminMediaUpload } from './mediaPipeline';
+import { refundBkashPayment } from './payments/bkash';
 import { buildOrderInvoicePdfBytes } from './pdfInvoice';
+import { dispatchTransactionalSms, normalizeBangladeshPhone, type SmsTemplateKey } from './smsService';
+import {
+  initiateSslCommerzRefund,
+  querySslCommerzRefundStatus,
+  reconcileSslCommerzTransaction,
+} from './sslcommerz';
 import {
   hasSupabaseServiceRole,
   logWorkerEvent,
@@ -120,6 +129,11 @@ export async function handleAdminMutationOrQuery(
     pathname === '/api/admin/tickets/status' ||
     pathname === '/api/admin/media/upload' ||
     pathname === '/api/admin/email-logs' ||
+    pathname === '/api/admin/sms-logs' ||
+    pathname === '/api/admin/payments/transactions' ||
+    pathname === '/api/admin/payments/verify' ||
+    pathname === '/api/admin/payments/refund' ||
+    pathname.startsWith('/api/admin/customers/') ||
     (pathname.startsWith('/api/admin/orders/') && pathname.endsWith('/invoice'));
 
   if (!isNewAdminRoute) return null;
@@ -161,6 +175,278 @@ export async function handleAdminMutationOrQuery(
       createdAt: String(r.created_at || ''),
     }));
     return Response.json({ ok: true, logs }, { status: 200, headers: NO_STORE_HEADERS });
+  }
+
+  // 2b. Admin SMS Delivery Logs
+  if (pathname === '/api/admin/sms-logs' && request.method === 'GET') {
+    const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit') || 30)));
+    const rows = await supabaseRestSelect(
+      'sms_logs',
+      `select=*&order=created_at.desc&limit=${limit}`,
+      env
+    );
+    const logs = rows.map((r) => ({
+      id: String(r.id || ''),
+      orderNumber: typeof r.order_number === 'string' ? r.order_number : undefined,
+      template: String(r.template || ''),
+      recipientPhone: String(r.recipient_phone || ''),
+      provider: String(r.provider || 'unconfigured'),
+      status: String(r.status || 'not_configured'),
+      providerMessageId:
+        typeof r.provider_message_id === 'string' ? r.provider_message_id : undefined,
+      attempts: Number(r.attempts || 1),
+      lastError: typeof r.last_error === 'string' ? r.last_error : undefined,
+      createdAt: String(r.created_at || ''),
+    }));
+    return Response.json({ ok: true, logs }, { status: 200, headers: NO_STORE_HEADERS });
+  }
+
+  // 2c. Admin Payment Gateway Transactions Ledger
+  if (pathname === '/api/admin/payments/transactions' && request.method === 'GET') {
+    const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit') || 40)));
+    const gateway = (url.searchParams.get('gateway') || '').trim().toLowerCase();
+    const orderNumber = (url.searchParams.get('orderNumber') || '').trim().toUpperCase();
+    const parts = ['select=*', 'order=created_at.desc', `limit=${limit}`];
+    if (gateway && ['sslcommerz', 'bkash', 'nagad', 'rocket'].includes(gateway)) {
+      parts.push(`gateway=eq.${encodeURIComponent(gateway)}`);
+    }
+    if (orderNumber) {
+      parts.push(`order_number=eq.${encodeURIComponent(orderNumber)}`);
+    }
+    const rows = await supabaseRestSelect('payment_transactions', parts.join('&'), env);
+    const transactions = rows.map((r) => ({
+      id: String(r.id || ''),
+      orderId: String(r.order_id || ''),
+      orderNumber: String(r.order_number || ''),
+      gateway: String(r.gateway || 'sslcommerz'),
+      tranId: String(r.tran_id || ''),
+      valId: typeof r.val_id === 'string' ? r.val_id : undefined,
+      bankTranId: typeof r.bank_tran_id === 'string' ? r.bank_tran_id : undefined,
+      gatewayTxId: typeof r.gateway_tx_id === 'string' ? r.gateway_tx_id : undefined,
+      amountBDT: Number(r.amount_bdt || 0),
+      currency: String(r.currency || 'BDT'),
+      status: String(r.status || 'initiated'),
+      refundRefId: typeof r.refund_ref_id === 'string' ? r.refund_ref_id : undefined,
+      refundAmountBDT:
+        r.refund_amount_bdt === null || r.refund_amount_bdt === undefined
+          ? undefined
+          : Number(r.refund_amount_bdt),
+      refundStatus: typeof r.refund_status === 'string' ? r.refund_status : undefined,
+      refundReason: typeof r.refund_reason === 'string' ? r.refund_reason : undefined,
+      refundedAt: typeof r.refunded_at === 'string' ? r.refunded_at : undefined,
+      expiresAt: typeof r.expires_at === 'string' ? r.expires_at : undefined,
+      verifiedAt: typeof r.verified_at === 'string' ? r.verified_at : undefined,
+      createdAt: String(r.created_at || ''),
+    }));
+    return Response.json({ ok: true, transactions }, { status: 200, headers: NO_STORE_HEADERS });
+  }
+
+  // 2d. Admin Gateway Transaction Reconcile / Timeout Expiry Check
+  if (pathname === '/api/admin/payments/verify' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      tranId?: string;
+      expireAbandoned?: boolean;
+    };
+    const tranId = (body.tranId || '').trim();
+    if (!tranId) {
+      return Response.json({ error: 'tranId is required.' }, { status: 400, headers: NO_STORE_HEADERS });
+    }
+    const appOrigin = (env.APP_URL || url.origin).replace(/\/+$/, '');
+    const res = await reconcileSslCommerzTransaction({
+      tranId,
+      env,
+      appOrigin,
+      expireAbandoned: Boolean(body.expireAbandoned),
+    });
+    if (!res.ok) {
+      return Response.json({ error: res.error }, { status: res.status, headers: NO_STORE_HEADERS });
+    }
+    logWorkerEvent('info', 'admin_mutation_audit', {
+      uid: auth.user.uid,
+      role: auth.role,
+      action: 'reconcile_gateway_tx',
+      tranId,
+      outcome: res.outcome,
+    });
+    return Response.json(res, { status: 200, headers: NO_STORE_HEADERS });
+  }
+
+  // 2e. Admin Gateway Refund Initiation & Status Query (SSLCommerz / bKash)
+  if (pathname === '/api/admin/payments/refund' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      orderNumber?: string;
+      gateway?: string;
+      amountBDT?: number;
+      reason?: string;
+      refundRefId?: string;
+    };
+    const appOrigin = (env.APP_URL || url.origin).replace(/\/+$/, '');
+
+    if (body.refundRefId && !body.orderNumber) {
+      const pollRes = await querySslCommerzRefundStatus({
+        refundRefId: body.refundRefId.trim(),
+        env,
+        appOrigin,
+      });
+      if (!pollRes.ok) {
+        return Response.json(
+          { error: pollRes.error },
+          { status: pollRes.status, headers: NO_STORE_HEADERS }
+        );
+      }
+      return Response.json(pollRes, { status: 200, headers: NO_STORE_HEADERS });
+    }
+
+    const orderNumber = (body.orderNumber || '').trim().toUpperCase();
+    if (!orderNumber) {
+      return Response.json(
+        { error: 'orderNumber is required for refund initiation.' },
+        { status: 400, headers: NO_STORE_HEADERS }
+      );
+    }
+
+    const reason = (body.reason || 'Customer refund approved by FUGLU Admin').trim();
+    const txRows = await supabaseRestSelect(
+      'payment_transactions',
+      `order_number=eq.${encodeURIComponent(orderNumber)}&status=eq.validated&order=created_at.desc&limit=1`,
+      env
+    );
+    const txGateway = (body.gateway || String(txRows[0]?.gateway || 'sslcommerz'))
+      .trim()
+      .toLowerCase();
+
+    if (txGateway === 'bkash') {
+      const res = await refundBkashPayment({
+        orderNumber,
+        amountBDT: body.amountBDT,
+        reason,
+        env,
+        appOrigin,
+      });
+      if (!res.ok) {
+        return Response.json({ error: res.error }, { status: res.status, headers: NO_STORE_HEADERS });
+      }
+      logWorkerEvent('info', 'admin_mutation_audit', {
+        uid: auth.user.uid,
+        role: auth.role,
+        action: 'refund_bkash',
+        orderNumber,
+        refundRefId: res.refundRefId,
+      });
+      return Response.json(res, { status: 200, headers: NO_STORE_HEADERS });
+    }
+
+    if (txGateway === 'sslcommerz') {
+      const res = await initiateSslCommerzRefund({
+        orderNumber,
+        amountBDT: body.amountBDT,
+        reason,
+        env,
+        appOrigin,
+      });
+      if (!res.ok) {
+        return Response.json({ error: res.error }, { status: res.status, headers: NO_STORE_HEADERS });
+      }
+      logWorkerEvent('info', 'admin_mutation_audit', {
+        uid: auth.user.uid,
+        role: auth.role,
+        action: 'refund_sslcommerz',
+        orderNumber,
+        refundRefId: res.refundRefId,
+      });
+      return Response.json(res, { status: 200, headers: NO_STORE_HEADERS });
+    }
+
+    return Response.json(
+      {
+        error: `Direct automated gateway refund is currently supported for SSLCommerz and bKash. For ${txGateway.toUpperCase()}, refund externally and update payment verification status to "refunded".`,
+      },
+      { status: 400, headers: NO_STORE_HEADERS }
+    );
+  }
+
+  // 2f. Admin Customer Profile Update & Order History
+  if (pathname.startsWith('/api/admin/customers/')) {
+    const rest = pathname.slice('/api/admin/customers/'.length);
+    if (rest.endsWith('/orders') && request.method === 'GET') {
+      const customerUid = decodeURIComponent(rest.slice(0, -'/orders'.length)).trim();
+      if (!customerUid) {
+        return Response.json({ error: 'Customer UID is required.' }, { status: 400 });
+      }
+      const customerRow = await supabaseRestGetOne(
+        'customers',
+        `uid=eq.${encodeURIComponent(customerUid)}`,
+        env
+      );
+      const phone = customerRow ? String(customerRow.phone || '').trim() : '';
+      const filter = phone
+        ? `or=(customer_uid.eq.${encodeURIComponent(customerUid)},customer_phone.eq.${encodeURIComponent(phone)})`
+        : `customer_uid=eq.${encodeURIComponent(customerUid)}`;
+      const rows = await supabaseRestSelect(
+        'orders',
+        `select=*&${filter}&order=created_at.desc&limit=50`,
+        env
+      );
+      return Response.json({ ok: true, rows }, { status: 200, headers: NO_STORE_HEADERS });
+    }
+
+    if (!rest.includes('/') && request.method === 'PATCH') {
+      const customerUid = decodeURIComponent(rest).trim();
+      const body = (await request.json().catch(() => ({}))) as {
+        name?: string;
+        phone?: string;
+        email?: string;
+        defaultAddress?: string;
+        defaultCity?: string;
+      };
+      const name = (body.name || '').trim().slice(0, 120);
+      const phone = (body.phone || '').trim().slice(0, 40);
+      const email = (body.email || '').trim().slice(0, 160);
+      const defaultAddress = (body.defaultAddress || '').trim().slice(0, 360);
+      const defaultCity = (body.defaultCity || '').trim().slice(0, 80);
+
+      if (name.length < 2) {
+        return Response.json({ error: 'Customer name must be at least 2 characters.' }, { status: 400 });
+      }
+      if (phone && !normalizeBangladeshPhone(phone) && phone.replace(/\D+/g, '').length < 6) {
+        return Response.json({ error: 'Please provide a valid customer phone number.' }, { status: 400 });
+      }
+      if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return Response.json({ error: 'Please provide a valid email address.' }, { status: 400 });
+      }
+
+      const patchRes = await supabaseRestUpdate({
+        table: 'customers',
+        filterQuery: `uid=eq.${encodeURIComponent(customerUid)}`,
+        patch: {
+          name,
+          phone,
+          email,
+          default_address: defaultAddress,
+          default_city: defaultCity,
+          updated_at: new Date().toISOString(),
+        },
+        env,
+        returnRepresentation: true,
+      });
+      if (!patchRes.ok || !patchRes.rows?.length) {
+        return Response.json(
+          { error: patchRes.error || 'Customer record not found.' },
+          { status: patchRes.ok ? 404 : 400, headers: NO_STORE_HEADERS }
+        );
+      }
+
+      logWorkerEvent('info', 'admin_mutation_audit', {
+        uid: auth.user.uid,
+        role: auth.role,
+        action: 'update_customer_profile',
+        customerUid,
+      });
+      return Response.json(
+        { ok: true, customer: patchRes.rows[0] },
+        { status: 200, headers: NO_STORE_HEADERS }
+      );
+    }
   }
 
   // 3. Admin Commercial PDF Invoice Download
@@ -206,7 +492,8 @@ export async function handleAdminMutationOrQuery(
       notes: typeof row.notes === 'string' ? row.notes : undefined,
       createdAt: String(row.created_at || new Date().toISOString()),
     };
-    const pdfBytes = buildOrderInvoicePdfBytes(order);
+    const invoiceLang = url.searchParams.get('lang') === 'bn' ? 'bn' : 'en';
+    const pdfBytes = await buildOrderInvoicePdfBytes(order, undefined, { lang: invoiceLang });
     return new Response(pdfBytes as unknown as BodyInit, {
       status: 200,
       headers: {
@@ -350,6 +637,19 @@ export async function handleAdminMutationOrQuery(
     }
     const id = cat.id || makeId('cat', cat.nameEn || cat.nameBn);
     const slug = buildSlug(cat.slug || cat.nameEn, id);
+
+    const slugCollisions = await supabaseRestSelect(
+      'categories',
+      `select=id,slug&slug=eq.${encodeURIComponent(slug)}&limit=2`,
+      env
+    );
+    if (slugCollisions.some((c) => String(c.id || '') !== id)) {
+      return Response.json(
+        { error: `Category slug "${slug}" is already used by another category.` },
+        { status: 409, headers: NO_STORE_HEADERS }
+      );
+    }
+
     const parentId = cat.parentId || null;
     const level = typeof cat.level === 'number' ? cat.level : parentId ? 1 : 0;
 
@@ -459,6 +759,25 @@ export async function handleAdminMutationOrQuery(
 
     const id = prod.id || makeId('prod', prod.titleEn || prod.titleBn);
     const slug = buildSlug(prod.slug || prod.titleEn, id);
+
+    if (prod.promoVideoUrl && !isSafeMediaUrl(prod.promoVideoUrl)) {
+      return Response.json(
+        { error: 'Invalid product showcase video URL.' },
+        { status: 400, headers: NO_STORE_HEADERS }
+      );
+    }
+
+    const slugCollisions = await supabaseRestSelect(
+      'products',
+      `select=id,slug&slug=eq.${encodeURIComponent(slug)}&limit=2`,
+      env
+    );
+    if (slugCollisions.some((p) => String(p.id || '') !== id)) {
+      return Response.json(
+        { error: `Product slug "${slug}" is already used by another product.` },
+        { status: 409, headers: NO_STORE_HEADERS }
+      );
+    }
 
     const catRows = await supabaseRestSelect('categories', 'select=id,parent_id&limit=100', env);
     const cats = catRows.map((c) => ({
@@ -716,6 +1035,19 @@ export async function handleAdminMutationOrQuery(
     }
     const id = promo.id || makeId('promo', promo.titleEn || promo.titleBn);
     const slug = buildSlug(promo.slug || promo.titleEn, id);
+
+    const promoSlugCollisions = await supabaseRestSelect(
+      'promo_pages',
+      `select=id,slug&slug=eq.${encodeURIComponent(slug)}&limit=2`,
+      env
+    );
+    if (promoSlugCollisions.some((p) => String(p.id || '') !== id)) {
+      return Response.json(
+        { error: `Promo slug "${slug}" is already used by another campaign.` },
+        { status: 409, headers: NO_STORE_HEADERS }
+      );
+    }
+
     const row = {
       id,
       slug,
@@ -793,47 +1125,76 @@ export async function handleAdminMutationOrQuery(
       return Response.json({ error: 'Order not found.' }, { status: 404 });
     }
 
-    const now = new Date().toISOString();
-    const patch: Record<string, unknown> = { updated_at: now };
-    if (body.status) patch.status = body.status;
-    if (body.paymentVerificationStatus) {
-      patch.payment_verification_status = body.paymentVerificationStatus;
-      if (body.paymentVerificationStatus === 'verified' && !existingRow.paid_at) {
-        patch.paid_at = now;
-      }
-    }
+    const prevStatus = String(existingRow.status || 'pending') as OrderStatus;
+    const prevPaymentStatus = String(
+      existingRow.payment_verification_status || 'pending_cod'
+    ) as PaymentVerificationStatus;
+    const nextStatus = body.status || prevStatus;
+    const nextPaymentStatus = (body.paymentVerificationStatus ||
+      prevPaymentStatus) as PaymentVerificationStatus;
 
-    const ordUpdate = await supabaseRestUpdate({ table: 'orders', filterQuery: filter, patch, env });
-    if (!ordUpdate.ok) {
-      return Response.json({ error: ordUpdate.error || 'Failed to update order.' }, { status: 500 });
+    if (!isAllowedOrderStatusTransition(prevStatus, nextStatus)) {
+      return Response.json(
+        { error: `Cannot transition order from "${prevStatus}" to "${nextStatus}".` },
+        { status: 409, headers: NO_STORE_HEADERS }
+      );
     }
 
     const ordNum = String(existingRow.order_number || body.orderNumber || '');
-    const trackingPatch: Record<string, unknown> = { updated_at: now };
-    if (body.status) trackingPatch.status = body.status;
-    if (body.paymentVerificationStatus) {
-      trackingPatch.payment_verification_status = body.paymentVerificationStatus;
-    }
-    await supabaseRestUpdate({
-      table: 'order_tracking',
-      filterQuery: `order_number=eq.${encodeURIComponent(ordNum)}`,
-      patch: trackingPatch,
+    const rpcRes = await supabaseServiceRpc<{
+      ok?: boolean;
+      status?: OrderStatus;
+      paymentVerificationStatus?: PaymentVerificationStatus;
+      stockRestored?: boolean;
+    }>(
+      'update_order_status_atomic',
+      {
+        p_order_id: String(existingRow.id || ''),
+        p_order_number: ordNum,
+        p_status: body.status || null,
+        p_payment_verification_status: body.paymentVerificationStatus || null,
+      },
       env,
-    }).catch(() => undefined);
+      12000
+    );
 
-    // Dispatch transactional email on meaningful lifecycle transitions
-    const prevStatus = String(existingRow.status || 'pending');
-    const nextStatus = body.status || (prevStatus as OrderStatus);
-    const templateMap: Partial<Record<OrderStatus, EmailTemplateKey>> = {
+    if (!rpcRes.ok) {
+      const msg = rpcRes.error || 'Failed to update order status atomically.';
+      const statusCode = msg.includes('INVALID_STATUS_TRANSITION') ? 409 : 500;
+      return Response.json({ error: msg }, { status: statusCode, headers: NO_STORE_HEADERS });
+    }
+
+    const now = new Date().toISOString();
+    const stockRestored = Boolean(rpcRes.data?.stockRestored);
+    if (stockRestored) {
+      await purgeStorefrontCaches(ctx);
+    }
+
+    // Dispatch transactional Email + SMS on order status and payment transitions
+    const statusTemplateMap: Partial<Record<OrderStatus, EmailTemplateKey & SmsTemplateKey>> = {
       confirmed: 'order_confirmed',
       shipped: 'order_shipped',
       delivered: 'order_delivered',
       cancelled: 'order_cancelled',
     };
-    const templateToSend =
-      body.status && body.status !== prevStatus ? templateMap[body.status] : undefined;
+    const templatesToSend: Array<EmailTemplateKey & SmsTemplateKey> = [];
+    if (body.status && body.status !== prevStatus && statusTemplateMap[body.status]) {
+      templatesToSend.push(statusTemplateMap[body.status]!);
+    }
+    if (
+      body.paymentVerificationStatus &&
+      body.paymentVerificationStatus !== prevPaymentStatus
+    ) {
+      if (body.paymentVerificationStatus === 'verified') {
+        templatesToSend.push('payment_confirmed');
+      } else if (body.paymentVerificationStatus === 'refunded') {
+        templatesToSend.push('payment_refunded');
+      } else if (body.paymentVerificationStatus === 'failed') {
+        templatesToSend.push('payment_failed');
+      }
+    }
 
-    if (templateToSend) {
+    if (templatesToSend.length > 0) {
       const orderObj: Order = {
         id: String(existingRow.id || ''),
         orderNumber: ordNum,
@@ -851,50 +1212,86 @@ export async function handleAdminMutationOrQuery(
         deliveryFeeBDT: Number(existingRow.delivery_fee_bdt || 0),
         totalBDT: Number(existingRow.total_bdt || 0),
         paymentMethod: String(existingRow.payment_method || 'cod') as Order['paymentMethod'],
-        paymentVerificationStatus: (body.paymentVerificationStatus ||
-          String(existingRow.payment_verification_status || 'pending_cod')) as PaymentVerificationStatus,
+        paymentReference:
+          typeof existingRow.payment_reference === 'string'
+            ? existingRow.payment_reference
+            : undefined,
+        paymentTxId:
+          typeof existingRow.payment_tx_id === 'string' ? existingRow.payment_tx_id : undefined,
+        paymentVerificationStatus: nextPaymentStatus,
         status: nextStatus,
         createdAt: String(existingRow.created_at || now),
       };
-      const emailTask = dispatchTransactionalEmail({
-        template: templateToSend,
-        order: orderObj,
-        appUrl: env.APP_URL || url.origin,
-        env,
-      });
-      if (ctx?.waitUntil) ctx.waitUntil(emailTask);
-      else await emailTask;
+      const notifyTask = Promise.allSettled(
+        templatesToSend.flatMap((tpl) => [
+          dispatchTransactionalEmail({
+            template: tpl,
+            order: orderObj,
+            appUrl: env.APP_URL || url.origin,
+            env,
+          }),
+          dispatchTransactionalSms({
+            template: tpl,
+            order: orderObj,
+            appUrl: env.APP_URL || url.origin,
+            env,
+          }),
+        ])
+      );
+      if (ctx?.waitUntil) ctx.waitUntil(notifyTask);
+      else await notifyTask;
     }
 
     logWorkerEvent('info', 'admin_mutation_audit', {
       uid: auth.user.uid,
       action: 'update_order_status',
       orderNumber: ordNum,
-      status: body.status,
-      paymentVerificationStatus: body.paymentVerificationStatus,
+      status: nextStatus,
+      paymentVerificationStatus: nextPaymentStatus,
+      stockRestored,
     });
 
-    return Response.json({ ok: true }, { status: 200, headers: NO_STORE_HEADERS });
+    return Response.json(
+      {
+        ok: true,
+        status: nextStatus,
+        paymentVerificationStatus: nextPaymentStatus,
+        stockRestored,
+      },
+      { status: 200, headers: NO_STORE_HEADERS }
+    );
   }
 
-  // 11. Support Ticket Status Update
+  // 11. Support Ticket Status & Reply Summary Update
   if (pathname === '/api/admin/tickets/status' && request.method === 'POST') {
     const body = (await request.json().catch(() => ({}))) as {
       ticketId?: string;
       status?: SupportTicket['status'];
+      agentReplySummary?: string;
     };
-    if (!body.ticketId || !body.status || !VALID_TICKET_STATUSES.has(body.status)) {
+    if (!body.ticketId || (body.status && !VALID_TICKET_STATUSES.has(body.status))) {
       return Response.json({ error: 'Valid ticketId and status are required.' }, { status: 400 });
+    }
+    const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+    if (body.status) patch.status = body.status;
+    if (typeof body.agentReplySummary === 'string') {
+      patch.agent_reply_summary = body.agentReplySummary.trim().slice(0, 2000) || null;
     }
     const res = await supabaseRestUpdate({
       table: 'support_tickets',
       filterQuery: `id=eq.${encodeURIComponent(body.ticketId)}`,
-      patch: { status: body.status, updated_at: new Date().toISOString() },
+      patch,
       env,
     });
     if (!res.ok) {
       return Response.json({ error: res.error || 'Failed to update ticket.' }, { status: 500 });
     }
+    logWorkerEvent('info', 'admin_mutation_audit', {
+      uid: auth.user.uid,
+      role: auth.role,
+      action: 'update_ticket',
+      ticketId: body.ticketId,
+    });
     return Response.json({ ok: true }, { status: 200, headers: NO_STORE_HEADERS });
   }
 

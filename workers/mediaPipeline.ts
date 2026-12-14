@@ -6,6 +6,7 @@ import {
 } from './supabaseAuth';
 
 export const MAX_MEDIA_BYTES = 5 * 1024 * 1024;
+export const MAX_VIDEO_BYTES = 15 * 1024 * 1024;
 export type AllowedImageFolder = 'products' | 'hero' | 'logo' | 'categories' | 'promos';
 
 const ALLOWED_FOLDERS = new Set<AllowedImageFolder>([
@@ -21,6 +22,11 @@ export interface VerifiedImageFile {
   ext: 'png' | 'jpg' | 'webp' | 'avif';
   width?: number;
   height?: number;
+}
+
+export interface VerifiedVideoFile {
+  mimeType: 'video/mp4' | 'video/webm';
+  ext: 'mp4' | 'webm';
 }
 
 export function detectImageSignatureAndDimensions(bytes: Uint8Array): VerifiedImageFile | null {
@@ -140,6 +146,65 @@ export function detectImageSignatureAndDimensions(bytes: Uint8Array): VerifiedIm
   return null;
 }
 
+export function detectVideoSignature(bytes: Uint8Array): VerifiedVideoFile | null {
+  if (!bytes || bytes.byteLength < 12 || bytes.byteLength > MAX_VIDEO_BYTES) {
+    return null;
+  }
+
+  const headText = new TextDecoder()
+    .decode(bytes.subarray(0, Math.min(256, bytes.byteLength)))
+    .toLowerCase();
+  if (
+    headText.includes('<svg') ||
+    headText.includes('<script') ||
+    headText.includes('<!doctype') ||
+    headText.includes('<html') ||
+    headText.includes('<?php')
+  ) {
+    return null;
+  }
+
+  // MP4: ISO Base Media File Format ....ftyp(isom|iso2|mp41|mp42|avc1|m4v )
+  if (
+    bytes.length >= 12 &&
+    bytes[4] === 0x66 &&
+    bytes[5] === 0x74 &&
+    bytes[6] === 0x79 &&
+    bytes[7] === 0x70
+  ) {
+    const brand = new TextDecoder().decode(bytes.subarray(8, 12)).toLowerCase();
+    if (
+      brand === 'isom' ||
+      brand === 'iso2' ||
+      brand === 'mp41' ||
+      brand === 'mp42' ||
+      brand === 'avc1' ||
+      brand === 'm4v ' ||
+      brand === 'qt  '
+    ) {
+      return { mimeType: 'video/mp4', ext: 'mp4' };
+    }
+  }
+
+  // WebM: EBML header 1A 45 DF A3 + "webm" DocType within first 128 bytes
+  if (
+    bytes.length >= 16 &&
+    bytes[0] === 0x1a &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0xdf &&
+    bytes[3] === 0xa3
+  ) {
+    const ebmlProbe = new TextDecoder()
+      .decode(bytes.subarray(0, Math.min(128, bytes.byteLength)))
+      .toLowerCase();
+    if (ebmlProbe.includes('webm')) {
+      return { mimeType: 'video/webm', ext: 'webm' };
+    }
+  }
+
+  return null;
+}
+
 export async function handleAdminMediaUpload(
   request: Request,
   user: VerifiedSupabaseUser,
@@ -148,6 +213,7 @@ export async function handleAdminMediaUpload(
   const contentType = (request.headers.get('Content-Type') || '').toLowerCase();
   let folder: AllowedImageFolder = 'products';
   let altText = '';
+  let mediaKind: 'image' | 'video' = 'image';
   let bytes: Uint8Array | null = null;
 
   if (contentType.includes('multipart/form-data')) {
@@ -160,16 +226,31 @@ export async function handleAdminMediaUpload(
     altText = String(form.get('altText') || '').trim().slice(0, 200);
     const fileField = form.get('file');
     if (!(fileField instanceof File)) {
-      return Response.json({ error: 'Uploaded image file is missing.' }, { status: 400 });
+      return Response.json({ error: 'Uploaded media file is missing.' }, { status: 400 });
     }
-    if (fileField.size > MAX_MEDIA_BYTES) {
-      return Response.json({ error: 'Image must be 5 MB or smaller.' }, { status: 400 });
+    const rawKind = String(form.get('kind') || '').trim().toLowerCase();
+    mediaKind =
+      rawKind === 'video' || fileField.type.toLowerCase().startsWith('video/')
+        ? 'video'
+        : 'image';
+    const maxBytes = mediaKind === 'video' ? MAX_VIDEO_BYTES : MAX_MEDIA_BYTES;
+    if (fileField.size > maxBytes) {
+      return Response.json(
+        {
+          error:
+            mediaKind === 'video'
+              ? 'Video must be 15 MB or smaller.'
+              : 'Image must be 5 MB or smaller.',
+        },
+        { status: 400 }
+      );
     }
     bytes = new Uint8Array(await fileField.arrayBuffer());
   } else {
     const body = (await request.json().catch(() => ({}))) as {
       folder?: string;
       altText?: string;
+      kind?: string;
       dataUrl?: string;
       base64?: string;
     };
@@ -177,14 +258,27 @@ export async function handleAdminMediaUpload(
     folder = ALLOWED_FOLDERS.has(rawFolder) ? rawFolder : 'products';
     altText = String(body.altText || '').trim().slice(0, 200);
     const raw = (body.dataUrl || body.base64 || '').trim();
+    mediaKind =
+      body.kind === 'video' || raw.toLowerCase().startsWith('data:video/')
+        ? 'video'
+        : 'image';
+    const maxBytes = mediaKind === 'video' ? MAX_VIDEO_BYTES : MAX_MEDIA_BYTES;
     const b64Match = /^(?:data:[^;]+;base64,)?([A-Za-z0-9+/=\s]+)$/.exec(raw);
     if (!b64Match) {
-      return Response.json({ error: 'Invalid image payload.' }, { status: 400 });
+      return Response.json({ error: 'Invalid media payload.' }, { status: 400 });
     }
     const cleanB64 = b64Match[1].replace(/\s+/g, '');
     const binaryStr = atob(cleanB64);
-    if (binaryStr.length > MAX_MEDIA_BYTES) {
-      return Response.json({ error: 'Image must be 5 MB or smaller.' }, { status: 400 });
+    if (binaryStr.length > maxBytes) {
+      return Response.json(
+        {
+          error:
+            mediaKind === 'video'
+              ? 'Video must be 15 MB or smaller.'
+              : 'Image must be 5 MB or smaller.',
+        },
+        { status: 400 }
+      );
     }
     const arr = new Uint8Array(binaryStr.length);
     for (let i = 0; i < binaryStr.length; i += 1) {
@@ -193,19 +287,32 @@ export async function handleAdminMediaUpload(
     bytes = arr;
   }
 
+  const maxBytes = mediaKind === 'video' ? MAX_VIDEO_BYTES : MAX_MEDIA_BYTES;
   if (!bytes || bytes.byteLength === 0) {
-    return Response.json({ error: 'Empty image payload.' }, { status: 400 });
+    return Response.json({ error: 'Empty media payload.' }, { status: 400 });
   }
-  if (bytes.byteLength > MAX_MEDIA_BYTES) {
-    return Response.json({ error: 'Image must be 5 MB or smaller.' }, { status: 400 });
+  if (bytes.byteLength > maxBytes) {
+    return Response.json(
+      {
+        error:
+          mediaKind === 'video'
+            ? 'Video must be 15 MB or smaller.'
+            : 'Image must be 5 MB or smaller.',
+      },
+      { status: 400 }
+    );
   }
 
-  const verified = detectImageSignatureAndDimensions(bytes);
+  const verified: (VerifiedImageFile & { width?: number; height?: number }) | VerifiedVideoFile | null =
+    mediaKind === 'video' ? detectVideoSignature(bytes) : detectImageSignatureAndDimensions(bytes);
+
   if (!verified) {
     return Response.json(
       {
         error:
-          'Rejected file signature. Only verified PNG, JPEG, WebP, or AVIF images under 5 MB are permitted (SVG/HTML blocked).',
+          mediaKind === 'video'
+            ? 'Rejected file signature. Only verified MP4 or WebM videos under 15 MB are permitted.'
+            : 'Rejected file signature. Only verified PNG, JPEG, WebP, or AVIF images under 5 MB are permitted (SVG/HTML blocked).',
       },
       { status: 400 }
     );
@@ -226,6 +333,9 @@ export async function handleAdminMediaUpload(
     return Response.json({ error: uploadRes.error }, { status: 502 });
   }
 
+  const verifiedWidth = 'width' in verified ? verified.width : undefined;
+  const verifiedHeight = 'height' in verified ? verified.height : undefined;
+
   const assetRecord = {
     id: assetId,
     folder,
@@ -233,8 +343,8 @@ export async function handleAdminMediaUpload(
     public_url: uploadRes.publicUrl,
     mime_type: verified.mimeType,
     byte_size: bytes.byteLength,
-    width: verified.width ?? null,
-    height: verified.height ?? null,
+    width: verifiedWidth ?? null,
+    height: verifiedHeight ?? null,
     alt_text: altText,
     uploaded_by: user.uid,
     created_at: new Date().toISOString(),
@@ -257,8 +367,8 @@ export async function handleAdminMediaUpload(
         publicUrl: uploadRes.publicUrl,
         mimeType: verified.mimeType,
         byteSize: bytes.byteLength,
-        width: verified.width,
-        height: verified.height,
+        width: verifiedWidth,
+        height: verifiedHeight,
         altText,
         createdAt: assetRecord.created_at,
       },

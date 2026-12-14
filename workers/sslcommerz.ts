@@ -1,13 +1,18 @@
 import type { Order } from '../src/lib/commerce';
+import { purgeStorefrontCaches } from './cacheHelper';
 import { dispatchTransactionalEmail } from './emailService';
 import { dispatchAuthoritativePurchaseCapi } from './metaCapi';
+import { mapDbOrderRowToOrder } from './payments/types';
+import { dispatchTransactionalSms } from './smsService';
 import {
   fetchWithTimeout,
   hasSupabaseServiceRole,
   logWorkerEvent,
   supabaseRestGetOne,
+  supabaseRestSelect,
   supabaseRestUpdate,
   supabaseRestUpsert,
+  supabaseServiceRpc,
   type WorkerEnv,
 } from './supabaseAuth';
 
@@ -35,42 +40,6 @@ export function isSafeMonetaryMatch(a: number, b: number): boolean {
   return Math.abs(Math.round(a * 100) - Math.round(b * 100)) <= 1;
 }
 
-function mapDbOrderRowToOrder(row: Record<string, unknown>): Order {
-  return {
-    id: String(row.id || ''),
-    orderNumber: String(row.order_number || ''),
-    invoiceNumber:
-      typeof row.invoice_number === 'string' && row.invoice_number
-        ? row.invoice_number
-        : `INV-${String(row.order_number || '')}`,
-    customerUid: typeof row.customer_uid === 'string' ? row.customer_uid : null,
-    customerName: String(row.customer_name || ''),
-    customerPhone: String(row.customer_phone || ''),
-    customerEmail: typeof row.customer_email === 'string' ? row.customer_email : undefined,
-    address: String(row.address || ''),
-    city: String(row.city || ''),
-    shippingZone: row.shipping_zone === 'outside_dhaka' ? 'outside_dhaka' : 'dhaka',
-    items: Array.isArray(row.items) ? (row.items as Order['items']) : [],
-    subtotalBDT: Number(row.subtotal_bdt || 0),
-    discountBDT: Number(row.discount_bdt || 0),
-    promoCode: typeof row.promo_code === 'string' ? row.promo_code : undefined,
-    deliveryFeeBDT: Number(row.delivery_fee_bdt || 0),
-    totalBDT: Number(row.total_bdt || 0),
-    paymentMethod: (String(row.payment_method || 'card') as Order['paymentMethod']),
-    paymentReference:
-      typeof row.payment_reference === 'string' ? row.payment_reference : undefined,
-    paymentVerificationStatus: String(
-      row.payment_verification_status || 'awaiting_gateway'
-    ) as Order['paymentVerificationStatus'],
-    paymentGateway: typeof row.payment_gateway === 'string' ? row.payment_gateway : undefined,
-    paymentTxId: typeof row.payment_tx_id === 'string' ? row.payment_tx_id : undefined,
-    paidAt: typeof row.paid_at === 'string' ? row.paid_at : undefined,
-    status: String(row.status || 'pending') as Order['status'],
-    notes: typeof row.notes === 'string' ? row.notes : undefined,
-    createdAt: String(row.created_at || new Date().toISOString()),
-  };
-}
-
 export async function initiateSslCommerzSession(params: {
   order: Order;
   appOrigin: string;
@@ -90,7 +59,6 @@ export async function initiateSslCommerzSession(params: {
     };
   }
 
-  // Database credentials required to persist payment transactions
   if (!hasSupabaseServiceRole(params.env)) {
     logWorkerEvent('error', 'sslcommerz_db_not_configured', {
       orderNumber: params.order.orderNumber,
@@ -100,6 +68,20 @@ export async function initiateSslCommerzSession(params: {
       status: 503,
       configured: true,
       error: 'Database service role credentials are required to persist payment transactions.',
+    };
+  }
+
+  // Lifecycle guard: never start a payment session for cancelled, already-verified, or refunded orders
+  if (
+    params.order.status === 'cancelled' ||
+    params.order.paymentVerificationStatus === 'verified' ||
+    params.order.paymentVerificationStatus === 'refunded'
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      configured: true,
+      error: `Cannot initiate SSLCommerz session for order in status "${params.order.status}" (${params.order.paymentVerificationStatus}).`,
     };
   }
 
@@ -172,8 +154,8 @@ export async function initiateSslCommerzSession(params: {
     }
 
     const now = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 30 * 60_000).toISOString();
 
-    // 1. Require a successfully persisted transaction row before returning gateway URL
     const ptxRes = await supabaseRestUpsert({
       table: 'payment_transactions',
       row: {
@@ -186,6 +168,7 @@ export async function initiateSslCommerzSession(params: {
         currency: 'BDT',
         status: 'initiated',
         session_key: data.sessionkey || null,
+        expires_at: expiresAt,
         gateway_response_json: data,
         created_at: now,
         updated_at: now,
@@ -199,7 +182,6 @@ export async function initiateSslCommerzSession(params: {
         tranId,
         error: ptxRes.error,
       });
-      // Fail closed: do NOT redirect the customer if transaction persistence fails
       return {
         ok: false,
         status: 500,
@@ -208,7 +190,6 @@ export async function initiateSslCommerzSession(params: {
       };
     }
 
-    // Link transaction to order in database
     const orderLinkRes = await supabaseRestUpdate({
       table: 'orders',
       filterQuery: `id=eq.${encodeURIComponent(params.order.id)}`,
@@ -226,7 +207,6 @@ export async function initiateSslCommerzSession(params: {
         tranId,
         error: orderLinkRes.error,
       });
-      // Fail closed: do NOT redirect if order linking fails
       return {
         ok: false,
         status: 500,
@@ -283,6 +263,92 @@ async function parseCallbackPayload(request: Request): Promise<Record<string, st
   return out;
 }
 
+async function finalizeSslCommerzVerifiedOrder(params: {
+  order: Order;
+  txRow: Record<string, unknown>;
+  tranId: string;
+  valId: string;
+  bankTranId?: string;
+  gatewayPayload: Record<string, unknown>;
+  appOrigin: string;
+  env: WorkerEnv;
+}): Promise<{ ok: true; order: Order } | { ok: false; error: string }> {
+  const { order, tranId, valId, bankTranId, gatewayPayload, appOrigin, env } = params;
+  const now = new Date().toISOString();
+
+  const txUpdateRes = await supabaseRestUpdate({
+    table: 'payment_transactions',
+    filterQuery: `tran_id=eq.${encodeURIComponent(tranId)}`,
+    patch: {
+      status: 'validated',
+      val_id: valId,
+      bank_tran_id: bankTranId || null,
+      gateway_tx_id: bankTranId || valId,
+      gateway_response_json: gatewayPayload,
+      verified_at: now,
+      updated_at: now,
+    },
+    env,
+  });
+
+  if (!txUpdateRes.ok) {
+    return { ok: false, error: txUpdateRes.error || 'Database update failed for payment transaction.' };
+  }
+
+  const nextOrderStatus = order.status === 'pending' ? 'confirmed' : order.status;
+  const orderUpdateRes = await supabaseRestUpdate({
+    table: 'orders',
+    filterQuery: `id=eq.${encodeURIComponent(order.id)}`,
+    patch: {
+      payment_verification_status: 'verified',
+      payment_gateway: 'sslcommerz',
+      payment_tx_id: valId,
+      payment_reference: bankTranId || valId,
+      paid_at: now,
+      status: nextOrderStatus,
+      updated_at: now,
+    },
+    env,
+    returnRepresentation: true,
+  });
+
+  if (!orderUpdateRes.ok || (orderUpdateRes.affectedRows !== undefined && orderUpdateRes.affectedRows === 0)) {
+    return { ok: false, error: orderUpdateRes.error || 'Database update failed for order verification.' };
+  }
+
+  const updatedOrder: Order = {
+    ...order,
+    status: nextOrderStatus,
+    paymentVerificationStatus: 'verified',
+    paymentGateway: 'sslcommerz',
+    paymentTxId: valId,
+    paymentReference: bankTranId || valId,
+    paidAt: now,
+  };
+
+  await Promise.allSettled([
+    dispatchAuthoritativePurchaseCapi({
+      order: updatedOrder,
+      eventSourceUrl: `${appOrigin}/track?order=${encodeURIComponent(order.orderNumber)}`,
+      env,
+    }),
+    dispatchTransactionalEmail({
+      template: 'payment_confirmed',
+      order: updatedOrder,
+      appUrl: appOrigin,
+      env,
+    }),
+    dispatchTransactionalSms({
+      template: 'payment_confirmed',
+      order: updatedOrder,
+      appUrl: appOrigin,
+      env,
+    }),
+  ]);
+
+  return { ok: true, order: updatedOrder };
+}
+
 export async function handleSslCommerzCallback(
   request: Request,
   action: 'success' | 'fail' | 'cancel' | 'ipn',
@@ -305,7 +371,6 @@ export async function handleSslCommerzCallback(
       : buildRedirect('', 'error');
   }
 
-  // 1. Require a valid tran_id in every callback
   if (!tranId) {
     logWorkerEvent('warn', 'sslcommerz_callback_missing_tran_id', { action });
     return action === 'ipn'
@@ -313,7 +378,6 @@ export async function handleSslCommerzCallback(
       : buildRedirect('', 'failed');
   }
 
-  // 2. Locate existing payment_transactions row by tran_id (NEVER rely on value_a or parsed order numbers)
   const txRow = await supabaseRestGetOne(
     'payment_transactions',
     `tran_id=eq.${encodeURIComponent(tranId)}`,
@@ -322,13 +386,11 @@ export async function handleSslCommerzCallback(
 
   if (!txRow) {
     logWorkerEvent('warn', 'sslcommerz_tx_not_found', { tranId, action });
-    // Reject callback without changing any order
     return action === 'ipn'
       ? Response.json({ ok: false, error: `No matching transaction found for tran_id: ${tranId}` }, { status: 404 })
       : buildRedirect('', 'failed');
   }
 
-  // Verify gateway field
   if (String(txRow.gateway || '').trim().toLowerCase() !== 'sslcommerz') {
     logWorkerEvent('warn', 'sslcommerz_tx_gateway_mismatch', { tranId, gateway: txRow.gateway });
     return action === 'ipn'
@@ -336,7 +398,6 @@ export async function handleSslCommerzCallback(
       : buildRedirect(String(txRow.order_number || ''), 'failed');
   }
 
-  // Verify transaction currency in local DB
   if (String(txRow.currency || '').trim().toUpperCase() !== 'BDT') {
     logWorkerEvent('warn', 'sslcommerz_tx_currency_invalid', { tranId, currency: txRow.currency });
     return action === 'ipn'
@@ -354,7 +415,6 @@ export async function handleSslCommerzCallback(
       : buildRedirect('', 'failed');
   }
 
-  // Locate the corresponding database order by txRow.order_id
   const orderRow = await supabaseRestGetOne(
     'orders',
     `id=eq.${encodeURIComponent(txOrderId)}`,
@@ -371,7 +431,6 @@ export async function handleSslCommerzCallback(
   const order = mapDbOrderRowToOrder(orderRow);
   const dbOrderNumber = order.orderNumber.trim().toUpperCase();
 
-  // Verify order number linkage between transaction and database order
   if (dbOrderNumber !== txOrderNumber) {
     logWorkerEvent('warn', 'sslcommerz_order_number_linkage_mismatch', {
       tranId,
@@ -383,7 +442,6 @@ export async function handleSslCommerzCallback(
       : buildRedirect(txOrderNumber, 'failed');
   }
 
-  // If callback payload contains value_a, it must match the verified order number
   const callbackValueA = (payload.value_a || '').trim().toUpperCase();
   if (callbackValueA && callbackValueA !== txOrderNumber) {
     logWorkerEvent('warn', 'sslcommerz_callback_value_a_mismatch', {
@@ -396,7 +454,6 @@ export async function handleSslCommerzCallback(
       : buildRedirect(txOrderNumber, 'failed');
   }
 
-  // Verify transaction amount matches authoritative order total
   const txAmount = Number(txRow.amount_bdt || 0);
   const orderTotal = Number(order.totalBDT || 0);
   if (!isSafeMonetaryMatch(txAmount, orderTotal)) {
@@ -412,20 +469,18 @@ export async function handleSslCommerzCallback(
 
   const now = new Date().toISOString();
 
-  // 3. Handle fail and cancel callbacks
+  // Fail & cancel callbacks
   if (action === 'fail' || action === 'cancel') {
     const isAlreadyVerified =
       String(txRow.status || '').trim().toLowerCase() === 'validated' ||
-      order.paymentVerificationStatus === 'verified';
+      order.paymentVerificationStatus === 'verified' ||
+      order.paymentVerificationStatus === 'refunded';
 
-    // Do NOT downgrade a verified payment because a delayed fail/cancel callback arrives!
     if (isAlreadyVerified) {
       logWorkerEvent('info', 'sslcommerz_delayed_fail_cancel_ignored', {
         tranId,
         orderNumber: txOrderNumber,
         action,
-        txStatus: txRow.status,
-        orderVerificationStatus: order.paymentVerificationStatus,
       });
       return buildRedirect(txOrderNumber, 'success');
     }
@@ -446,24 +501,57 @@ export async function handleSslCommerzCallback(
       return buildRedirect(txOrderNumber, 'error');
     }
 
-    const orderUpdateRes = await supabaseRestUpdate({
-      table: 'orders',
-      filterQuery: `id=eq.${encodeURIComponent(order.id)}`,
-      patch: {
-        payment_verification_status: 'failed',
-        updated_at: now,
+    const atomicCancelRes = await supabaseServiceRpc<{ ok?: boolean; stockRestored?: boolean }>(
+      'update_order_status_atomic',
+      {
+        p_order_id: order.id,
+        p_order_number: txOrderNumber,
+        p_status: 'cancelled',
+        p_payment_verification_status: 'failed',
       },
       env,
-    });
-    if (!orderUpdateRes.ok) {
-      logWorkerEvent('error', 'sslcommerz_fail_order_update_failed', { orderId: order.id, error: orderUpdateRes.error });
+      12000
+    );
+    if (!atomicCancelRes.ok) {
+      logWorkerEvent('error', 'sslcommerz_fail_order_update_failed', {
+        orderId: order.id,
+        error: atomicCancelRes.error,
+      });
       return buildRedirect(txOrderNumber, 'error');
     }
+
+    if (atomicCancelRes.data?.stockRestored) {
+      await purgeStorefrontCaches();
+      logWorkerEvent('info', 'sslcommerz_fail_cancel_stock_restored', {
+        orderNumber: txOrderNumber,
+        action,
+      });
+    }
+
+    const failedOrder: Order = {
+      ...order,
+      status: 'cancelled',
+      paymentVerificationStatus: 'failed',
+    };
+    await Promise.allSettled([
+      dispatchTransactionalEmail({
+        template: 'payment_failed',
+        order: failedOrder,
+        appUrl: appOrigin,
+        env,
+      }),
+      dispatchTransactionalSms({
+        template: 'payment_failed',
+        order: failedOrder,
+        appUrl: appOrigin,
+        env,
+      }),
+    ]);
 
     return buildRedirect(txOrderNumber, action === 'cancel' ? 'cancelled' : 'failed');
   }
 
-  // 4. Handle success and IPN callbacks
+  // Success & IPN callbacks
   if (!cfg.configured) {
     return action === 'ipn'
       ? Response.json({ ok: false, error: 'SSLCommerz credentials missing.' }, { status: 503 })
@@ -478,7 +566,6 @@ export async function handleSslCommerzCallback(
       : buildRedirect(txOrderNumber, 'failed');
   }
 
-  // Safe idempotency: if already validated and verified, deduplicate cleanly without re-dispatching CAPI/email
   const isAlreadyValidated =
     String(txRow.status || '').trim().toLowerCase() === 'validated' &&
     order.paymentVerificationStatus === 'verified';
@@ -493,9 +580,11 @@ export async function handleSslCommerzCallback(
       : buildRedirect(txOrderNumber, 'success');
   }
 
-  // Ineligible order state check: do NOT overwrite cancelled or refunded orders
   const ineligibleOrderStatuses = new Set(['cancelled', 'refunded']);
-  if (ineligibleOrderStatuses.has(String(order.status || '').trim().toLowerCase())) {
+  if (
+    ineligibleOrderStatuses.has(String(order.status || '').trim().toLowerCase()) ||
+    order.paymentVerificationStatus === 'refunded'
+  ) {
     logWorkerEvent('warn', 'sslcommerz_order_ineligible_for_verification', {
       tranId,
       orderNumber: txOrderNumber,
@@ -506,7 +595,6 @@ export async function handleSslCommerzCallback(
       : buildRedirect(txOrderNumber, 'failed');
   }
 
-  // Query SSLCommerz validation API
   const validateUrl =
     `${cfg.baseUrl}/validator/api/validationserverAPI.php` +
     `?val_id=${encodeURIComponent(valId)}` +
@@ -532,30 +620,31 @@ export async function handleSslCommerzCallback(
     bank_tran_id?: string;
   };
 
-  // Validate SSLCommerz validation response:
-  // Requirement 1: Status must be VALID or VALIDATED
   const validStatuses = new Set(['VALID', 'VALIDATED']);
   const valStatus = String(valData.status || '').trim().toUpperCase();
   const verifiedStatus = validStatuses.has(valStatus);
 
-  // Requirement 2: tran_id must exactly match callback tranId AND persisted txRow tran_id
   const valTranId = String(valData.tran_id || '').trim();
   const tranIdMatches = valTranId === tranId && valTranId === String(txRow.tran_id || '').trim();
 
-  // Requirement 3: val_id consistency
   const responseValId = String(valData.val_id || '').trim();
   const valIdMatches = !responseValId || responseValId === valId;
 
-  // Requirement 4: Currency must be BDT
   const valCurrency = String(valData.currency_type || valData.currency || '').trim().toUpperCase();
   const verifiedCurrency = valCurrency === 'BDT';
 
-  // Requirement 5: Validated amount must match both persisted transaction amount and authoritative order total
   const paidAmount = Number(valData.amount || 0);
   const amountMatchesTx = isSafeMonetaryMatch(paidAmount, txAmount);
   const amountMatchesOrder = isSafeMonetaryMatch(paidAmount, orderTotal);
 
-  if (!verifiedStatus || !tranIdMatches || !valIdMatches || !verifiedCurrency || !amountMatchesTx || !amountMatchesOrder) {
+  if (
+    !verifiedStatus ||
+    !tranIdMatches ||
+    !valIdMatches ||
+    !verifiedCurrency ||
+    !amountMatchesTx ||
+    !amountMatchesOrder
+  ) {
     const mismatchReason = !verifiedStatus
       ? `invalid_gateway_status_${valStatus || 'empty'}`
       : !tranIdMatches
@@ -567,6 +656,12 @@ export async function handleSslCommerzCallback(
             : !amountMatchesTx
               ? 'tx_amount_mismatch'
               : 'order_amount_mismatch';
+
+    const dbTxStatus: 'currency_mismatch' | 'amount_mismatch' | 'failed' = !verifiedCurrency
+      ? 'currency_mismatch'
+      : !amountMatchesTx || !amountMatchesOrder
+        ? 'amount_mismatch'
+        : 'failed';
 
     logWorkerEvent('warn', 'sslcommerz_validation_rejected', {
       orderNumber: txOrderNumber,
@@ -581,14 +676,13 @@ export async function handleSslCommerzCallback(
       status: valStatus,
     });
 
-    // Record failure status on transaction
     await supabaseRestUpdate({
       table: 'payment_transactions',
       filterQuery: `tran_id=eq.${encodeURIComponent(tranId)}`,
       patch: {
-        status: mismatchReason,
+        status: dbTxStatus,
         val_id: valId,
-        gateway_response_json: valData,
+        gateway_response_json: { ...valData, mismatchReason },
         updated_at: now,
       },
       env,
@@ -599,88 +693,27 @@ export async function handleSslCommerzCallback(
       : buildRedirect(txOrderNumber, 'failed');
   }
 
-  // 5. Fail-closed payment state updates
-  // Step A: Update payment_transactions to 'validated'
-  const txUpdateRes = await supabaseRestUpdate({
-    table: 'payment_transactions',
-    filterQuery: `tran_id=eq.${encodeURIComponent(tranId)}`,
-    patch: {
-      status: 'validated',
-      val_id: valData.val_id || valId,
-      bank_tran_id: valData.bank_tran_id || null,
-      gateway_response_json: valData,
-      verified_at: now,
-      updated_at: now,
-    },
+  const finalRes = await finalizeSslCommerzVerifiedOrder({
+    order,
+    txRow,
+    tranId,
+    valId: valData.val_id || valId,
+    bankTranId: valData.bank_tran_id,
+    gatewayPayload: valData as Record<string, unknown>,
+    appOrigin,
     env,
   });
 
-  if (!txUpdateRes.ok) {
-    logWorkerEvent('error', 'sslcommerz_tx_validated_update_failed', {
+  if (!finalRes.ok) {
+    logWorkerEvent('error', 'sslcommerz_finalize_failed', {
+      orderNumber: txOrderNumber,
       tranId,
-      orderNumber: txOrderNumber,
-      error: txUpdateRes.error,
+      error: finalRes.error,
     });
-    // Fail closed: do NOT mark order verified, do NOT dispatch CAPI or email
     return action === 'ipn'
-      ? Response.json({ ok: false, error: 'Database update failed for payment transaction.' }, { status: 500 })
+      ? Response.json({ ok: false, error: finalRes.error }, { status: 500 })
       : buildRedirect(txOrderNumber, 'error');
   }
-
-  // Step B: Update orders to 'verified'
-  const nextOrderStatus = order.status === 'pending' ? 'confirmed' : order.status;
-  const orderUpdateRes = await supabaseRestUpdate({
-    table: 'orders',
-    filterQuery: `id=eq.${encodeURIComponent(order.id)}`,
-    patch: {
-      payment_verification_status: 'verified',
-      payment_gateway: 'sslcommerz',
-      payment_tx_id: valData.val_id || valId,
-      payment_reference: valData.bank_tran_id || valData.val_id || valId,
-      paid_at: now,
-      status: nextOrderStatus,
-      updated_at: now,
-    },
-    env,
-    returnRepresentation: true,
-  });
-
-  if (!orderUpdateRes.ok || (orderUpdateRes.affectedRows !== undefined && orderUpdateRes.affectedRows === 0)) {
-    logWorkerEvent('error', 'sslcommerz_order_verification_update_failed', {
-      orderId: order.id,
-      orderNumber: txOrderNumber,
-      error: orderUpdateRes.error || 'Zero rows affected',
-    });
-    // Fail closed: do NOT dispatch CAPI or email
-    return action === 'ipn'
-      ? Response.json({ ok: false, error: 'Database update failed for order payment verification.' }, { status: 500 })
-      : buildRedirect(txOrderNumber, 'error');
-  }
-
-  // Step C: ONLY after both database updates succeed, dispatch Purchase CAPI and email
-  const updatedOrder: Order = {
-    ...order,
-    status: nextOrderStatus,
-    paymentVerificationStatus: 'verified',
-    paymentGateway: 'sslcommerz',
-    paymentTxId: valData.val_id || valId,
-    paymentReference: valData.bank_tran_id || valData.val_id || valId,
-    paidAt: now,
-  };
-
-  await Promise.allSettled([
-    dispatchAuthoritativePurchaseCapi({
-      order: updatedOrder,
-      eventSourceUrl: `${appOrigin}/track?order=${encodeURIComponent(order.orderNumber)}`,
-      env,
-    }),
-    dispatchTransactionalEmail({
-      template: 'payment_confirmed',
-      order: updatedOrder,
-      appUrl: appOrigin,
-      env,
-    }),
-  ]);
 
   logWorkerEvent('info', 'sslcommerz_payment_verified', {
     orderNumber: txOrderNumber,
@@ -690,6 +723,534 @@ export async function handleSslCommerzCallback(
   });
 
   return action === 'ipn'
-    ? Response.json({ ok: true, status: 'validated', orderNumber: txOrderNumber, valId: valData.val_id || valId })
+    ? Response.json({
+        ok: true,
+        status: 'validated',
+        orderNumber: txOrderNumber,
+        valId: valData.val_id || valId,
+      })
     : buildRedirect(txOrderNumber, 'success');
+}
+
+export async function querySslCommerzTransaction(
+  tranId: string,
+  env: WorkerEnv
+): Promise<
+  | {
+      ok: true;
+      elements: Array<{
+        status?: string;
+        tran_id?: string;
+        val_id?: string;
+        bank_tran_id?: string;
+        amount?: string | number;
+        currency_type?: string;
+        currency?: string;
+      }>;
+      raw: Record<string, unknown>;
+    }
+  | { ok: false; status: number; error: string }
+> {
+  const cfg = getSslCommerzConfigStatus(env);
+  if (!cfg.configured) {
+    return { ok: false, status: 503, error: 'SSLCommerz credentials are not configured.' };
+  }
+
+  const queryUrl =
+    `${cfg.baseUrl}/validator/api/merchantTransIDvalidationAPI.php` +
+    `?tran_id=${encodeURIComponent(tranId)}` +
+    `&store_id=${encodeURIComponent(env.SSLCZ_STORE_ID!.trim())}` +
+    `&store_passwd=${encodeURIComponent(env.SSLCZ_STORE_PASSWD!.trim())}` +
+    `&v=1&format=json`;
+
+  const res = await fetchWithTimeout(queryUrl, { method: 'GET' }, 10000).catch(() => null);
+  if (!res || !res.ok) {
+    return { ok: false, status: 502, error: 'SSLCommerz transaction query API unreachable.' };
+  }
+
+  const raw = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  const elements = Array.isArray(raw.element)
+    ? (raw.element as Array<Record<string, unknown>>)
+    : raw.tran_id
+      ? [raw]
+      : [];
+
+  return {
+    ok: true,
+    elements: elements.map((el) => ({
+      status: typeof el.status === 'string' ? el.status : undefined,
+      tran_id: typeof el.tran_id === 'string' ? el.tran_id : undefined,
+      val_id: typeof el.val_id === 'string' ? el.val_id : undefined,
+      bank_tran_id: typeof el.bank_tran_id === 'string' ? el.bank_tran_id : undefined,
+      amount:
+        typeof el.amount === 'string' || typeof el.amount === 'number' ? el.amount : undefined,
+      currency_type: typeof el.currency_type === 'string' ? el.currency_type : undefined,
+      currency: typeof el.currency === 'string' ? el.currency : undefined,
+    })),
+    raw,
+  };
+}
+
+export async function reconcileSslCommerzTransaction(params: {
+  tranId: string;
+  env: WorkerEnv;
+  appOrigin: string;
+  expireAbandoned?: boolean;
+}): Promise<
+  | {
+      ok: true;
+      outcome: 'already_settled' | 'validated' | 'expired_cancelled' | 'still_pending';
+      tranId: string;
+      orderNumber: string;
+      stockRestored?: boolean;
+    }
+  | { ok: false; status: number; error: string }
+> {
+  if (!hasSupabaseServiceRole(params.env)) {
+    return { ok: false, status: 503, error: 'Service role credentials are required.' };
+  }
+
+  const txRow = await supabaseRestGetOne(
+    'payment_transactions',
+    `tran_id=eq.${encodeURIComponent(params.tranId)}`,
+    params.env
+  );
+  if (!txRow) {
+    return { ok: false, status: 404, error: `Transaction ${params.tranId} not found.` };
+  }
+  const orderRow = await supabaseRestGetOne(
+    'orders',
+    `id=eq.${encodeURIComponent(String(txRow.order_id || ''))}`,
+    params.env
+  );
+  if (!orderRow) {
+    return { ok: false, status: 404, error: 'Linked order not found.' };
+  }
+
+  const order = mapDbOrderRowToOrder(orderRow);
+  const currentTxStatus = String(txRow.status || '');
+  if (
+    currentTxStatus === 'validated' ||
+    currentTxStatus === 'refunded' ||
+    order.paymentVerificationStatus === 'verified' ||
+    order.paymentVerificationStatus === 'refunded'
+  ) {
+    return {
+      ok: true,
+      outcome: 'already_settled',
+      tranId: params.tranId,
+      orderNumber: order.orderNumber,
+    };
+  }
+
+  const queryRes = await querySslCommerzTransaction(params.tranId, params.env);
+  if (!queryRes.ok) {
+    return queryRes;
+  }
+
+  const matchedValid = queryRes.elements.find((el) => {
+    const st = String(el.status || '').trim().toUpperCase();
+    const cur = String(el.currency_type || el.currency || 'BDT').trim().toUpperCase();
+    return (
+      (st === 'VALID' || st === 'VALIDATED') &&
+      String(el.tran_id || '').trim() === params.tranId &&
+      cur === 'BDT' &&
+      isSafeMonetaryMatch(Number(el.amount || 0), order.totalBDT)
+    );
+  });
+
+  if (matchedValid && matchedValid.val_id) {
+    const finalRes = await finalizeSslCommerzVerifiedOrder({
+      order,
+      txRow,
+      tranId: params.tranId,
+      valId: matchedValid.val_id,
+      bankTranId: matchedValid.bank_tran_id,
+      gatewayPayload: queryRes.raw,
+      appOrigin: params.appOrigin,
+      env: params.env,
+    });
+    if (!finalRes.ok) {
+      return { ok: false, status: 500, error: finalRes.error };
+    }
+    return {
+      ok: true,
+      outcome: 'validated',
+      tranId: params.tranId,
+      orderNumber: order.orderNumber,
+    };
+  }
+
+  const expiresAtMs = txRow.expires_at ? Date.parse(String(txRow.expires_at)) : NaN;
+  const isExpired =
+    Boolean(params.expireAbandoned) || (!Number.isNaN(expiresAtMs) && Date.now() > expiresAtMs);
+  const hasExplicitFailure = queryRes.elements.some((el) => {
+    const st = String(el.status || '').trim().toUpperCase();
+    return st === 'FAILED' || st === 'CANCELLED' || st === 'INVALID_TRANSACTION';
+  });
+
+  if (isExpired || hasExplicitFailure) {
+    const now = new Date().toISOString();
+    await supabaseRestUpdate({
+      table: 'payment_transactions',
+      filterQuery: `tran_id=eq.${encodeURIComponent(params.tranId)}`,
+      patch: {
+        status: hasExplicitFailure ? 'failed' : 'expired',
+        gateway_response_json: queryRes.raw,
+        updated_at: now,
+      },
+      env: params.env,
+    });
+
+    const cancelRes = await supabaseServiceRpc<{ ok?: boolean; stockRestored?: boolean }>(
+      'update_order_status_atomic',
+      {
+        p_order_id: order.id,
+        p_order_number: order.orderNumber,
+        p_status: 'cancelled',
+        p_payment_verification_status: 'failed',
+      },
+      params.env,
+      12000
+    );
+
+    if (!cancelRes.ok) {
+      return { ok: false, status: 500, error: cancelRes.error };
+    }
+
+    const stockRestored = Boolean(cancelRes.data?.stockRestored);
+    if (stockRestored) {
+      await purgeStorefrontCaches();
+    }
+
+    const failedOrder: Order = {
+      ...order,
+      status: 'cancelled',
+      paymentVerificationStatus: 'failed',
+    };
+    await Promise.allSettled([
+      dispatchTransactionalEmail({
+        template: 'payment_failed',
+        order: failedOrder,
+        appUrl: params.appOrigin,
+        env: params.env,
+      }),
+      dispatchTransactionalSms({
+        template: 'payment_failed',
+        order: failedOrder,
+        appUrl: params.appOrigin,
+        env: params.env,
+      }),
+    ]);
+
+    return {
+      ok: true,
+      outcome: 'expired_cancelled',
+      tranId: params.tranId,
+      orderNumber: order.orderNumber,
+      stockRestored,
+    };
+  }
+
+  return {
+    ok: true,
+    outcome: 'still_pending',
+    tranId: params.tranId,
+    orderNumber: order.orderNumber,
+  };
+}
+
+export async function initiateSslCommerzRefund(params: {
+  orderNumber: string;
+  amountBDT?: number;
+  reason: string;
+  env: WorkerEnv;
+  appOrigin: string;
+}): Promise<
+  | {
+      ok: true;
+      orderNumber: string;
+      tranId: string;
+      refundRefId: string;
+      refundAmountBDT: number;
+      refundStatus: 'refunded' | 'refund_pending';
+      stockRestored: boolean;
+    }
+  | { ok: false; status: number; error: string }
+> {
+  const cfg = getSslCommerzConfigStatus(params.env);
+  if (!cfg.configured) {
+    return { ok: false, status: 503, error: 'SSLCommerz credentials are not configured.' };
+  }
+  if (!hasSupabaseServiceRole(params.env)) {
+    return { ok: false, status: 503, error: 'Database service role credentials are required.' };
+  }
+
+  const cleanOrderNum = params.orderNumber.trim().toUpperCase();
+  const orderRow = await supabaseRestGetOne(
+    'orders',
+    `order_number=eq.${encodeURIComponent(cleanOrderNum)}`,
+    params.env
+  );
+  if (!orderRow) {
+    return { ok: false, status: 404, error: `Order ${cleanOrderNum} not found.` };
+  }
+
+  const order = mapDbOrderRowToOrder(orderRow);
+  if (order.paymentVerificationStatus === 'refunded') {
+    return { ok: false, status: 409, error: 'Order payment has already been refunded.' };
+  }
+  if (order.paymentVerificationStatus !== 'verified') {
+    return {
+      ok: false,
+      status: 409,
+      error: 'Only verified online payments can be refunded through the gateway.',
+    };
+  }
+
+  const txRows = await supabaseRestSelect(
+    'payment_transactions',
+    `order_number=eq.${encodeURIComponent(cleanOrderNum)}&gateway=eq.sslcommerz&status=eq.validated&order=created_at.desc&limit=1`,
+    params.env
+  );
+  const txRow = txRows[0];
+  if (!txRow || !txRow.bank_tran_id) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Missing validated SSLCommerz bank_tran_id for this order.',
+    };
+  }
+
+  const refundAmount = Math.round(params.amountBDT ?? order.totalBDT);
+  if (!Number.isFinite(refundAmount) || refundAmount <= 0 || refundAmount > order.totalBDT) {
+    return {
+      ok: false,
+      status: 400,
+      error: `Refund amount must be between 1 and ${Math.round(order.totalBDT)} BDT.`,
+    };
+  }
+
+  const bankTranId = String(txRow.bank_tran_id);
+  const tranId = String(txRow.tran_id || '');
+  const cleanReason = (params.reason || 'Customer return / refund approved').trim().slice(0, 120);
+
+  const refundUrl =
+    `${cfg.baseUrl}/validator/api/merchantTransIDvalidationAPI.php` +
+    `?bank_tran_id=${encodeURIComponent(bankTranId)}` +
+    `&refund_amount=${encodeURIComponent(refundAmount.toFixed(2))}` +
+    `&refund_remarks=${encodeURIComponent(cleanReason)}` +
+    `&store_id=${encodeURIComponent(params.env.SSLCZ_STORE_ID!.trim())}` +
+    `&store_passwd=${encodeURIComponent(params.env.SSLCZ_STORE_PASSWD!.trim())}` +
+    `&v=1&format=json`;
+
+  const res = await fetchWithTimeout(refundUrl, { method: 'GET' }, 12000).catch(() => null);
+  if (!res || !res.ok) {
+    return { ok: false, status: 502, error: 'SSLCommerz Refund API unreachable.' };
+  }
+
+  const data = (await res.json().catch(() => ({}))) as {
+    APIConnect?: string;
+    status?: string;
+    refund_ref_id?: string;
+    bank_tran_id?: string;
+    trans_id?: string;
+    errorReason?: string;
+  };
+
+  const apiStatus = String(data.status || '').trim().toLowerCase();
+  if (
+    String(data.APIConnect || '').trim().toUpperCase() !== 'DONE' ||
+    (apiStatus !== 'success' && apiStatus !== 'processing')
+  ) {
+    return {
+      ok: false,
+      status: 502,
+      error: data.errorReason || `SSLCommerz refund rejected (status: ${data.status || 'unknown'}).`,
+    };
+  }
+
+  const now = new Date().toISOString();
+  const refundRefId = String(data.refund_ref_id || `REF-${tranId}`);
+  const isFinalized = apiStatus === 'success';
+  const nextTxStatus = isFinalized ? 'refunded' : 'refund_pending';
+
+  await supabaseRestUpdate({
+    table: 'payment_transactions',
+    filterQuery: `tran_id=eq.${encodeURIComponent(tranId)}`,
+    patch: {
+      status: nextTxStatus,
+      refund_ref_id: refundRefId,
+      refund_amount_bdt: refundAmount,
+      refund_status: apiStatus,
+      refund_reason: cleanReason,
+      ...(isFinalized ? { refunded_at: now } : {}),
+      refund_response_json: data,
+      updated_at: now,
+    },
+    env: params.env,
+  });
+
+  let stockRestored = false;
+  if (isFinalized) {
+    const rpcRes = await supabaseServiceRpc<{ ok?: boolean; stockRestored?: boolean }>(
+      'update_order_status_atomic',
+      {
+        p_order_id: order.id,
+        p_order_number: order.orderNumber,
+        p_status: null,
+        p_payment_verification_status: 'refunded',
+      },
+      params.env,
+      12000
+    );
+    if (!rpcRes.ok) {
+      return { ok: false, status: 500, error: rpcRes.error };
+    }
+    stockRestored = Boolean(rpcRes.data?.stockRestored);
+    if (stockRestored) {
+      await purgeStorefrontCaches();
+    }
+
+    const refundedOrder: Order = {
+      ...order,
+      paymentVerificationStatus: 'refunded',
+    };
+    await Promise.allSettled([
+      dispatchTransactionalEmail({
+        template: 'payment_refunded',
+        order: refundedOrder,
+        appUrl: params.appOrigin,
+        env: params.env,
+      }),
+      dispatchTransactionalSms({
+        template: 'payment_refunded',
+        order: refundedOrder,
+        appUrl: params.appOrigin,
+        env: params.env,
+      }),
+    ]);
+  }
+
+  logWorkerEvent('info', 'sslcommerz_refund_initiated', {
+    orderNumber: order.orderNumber,
+    tranId,
+    refundRefId,
+    refundAmount,
+    refundStatus: nextTxStatus,
+    stockRestored,
+  });
+
+  return {
+    ok: true,
+    orderNumber: order.orderNumber,
+    tranId,
+    refundRefId,
+    refundAmountBDT: refundAmount,
+    refundStatus: nextTxStatus,
+    stockRestored,
+  };
+}
+
+export async function querySslCommerzRefundStatus(params: {
+  refundRefId: string;
+  env: WorkerEnv;
+  appOrigin: string;
+}): Promise<
+  | { ok: true; status: string; settled: boolean; stockRestored: boolean; raw: Record<string, unknown> }
+  | { ok: false; status: number; error: string }
+> {
+  const cfg = getSslCommerzConfigStatus(params.env);
+  if (!cfg.configured) {
+    return { ok: false, status: 503, error: 'SSLCommerz credentials are not configured.' };
+  }
+  if (!hasSupabaseServiceRole(params.env)) {
+    return { ok: false, status: 503, error: 'Database service role credentials are required.' };
+  }
+
+  const queryUrl =
+    `${cfg.baseUrl}/validator/api/merchantTransIDvalidationAPI.php` +
+    `?refund_ref_id=${encodeURIComponent(params.refundRefId)}` +
+    `&store_id=${encodeURIComponent(params.env.SSLCZ_STORE_ID!.trim())}` +
+    `&store_passwd=${encodeURIComponent(params.env.SSLCZ_STORE_PASSWD!.trim())}` +
+    `&v=1&format=json`;
+
+  const res = await fetchWithTimeout(queryUrl, { method: 'GET' }, 10000).catch(() => null);
+  if (!res || !res.ok) {
+    return { ok: false, status: 502, error: 'SSLCommerz refund status API unreachable.' };
+  }
+
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  const gatewayStatus = String(data.status || '').trim().toLowerCase();
+  const settled = gatewayStatus === 'refunded' || gatewayStatus === 'success';
+
+  const txRow = await supabaseRestGetOne(
+    'payment_transactions',
+    `refund_ref_id=eq.${encodeURIComponent(params.refundRefId)}`,
+    params.env
+  );
+
+  let stockRestored = false;
+  if (txRow && settled && String(txRow.status || '') !== 'refunded') {
+    const now = new Date().toISOString();
+    await supabaseRestUpdate({
+      table: 'payment_transactions',
+      filterQuery: `id=eq.${encodeURIComponent(String(txRow.id || ''))}`,
+      patch: {
+        status: 'refunded',
+        refund_status: gatewayStatus,
+        refunded_at: now,
+        refund_response_json: data,
+        updated_at: now,
+      },
+      env: params.env,
+    });
+
+    const orderRow = await supabaseRestGetOne(
+      'orders',
+      `id=eq.${encodeURIComponent(String(txRow.order_id || ''))}`,
+      params.env
+    );
+    if (orderRow) {
+      const order = mapDbOrderRowToOrder(orderRow);
+      const rpcRes = await supabaseServiceRpc<{ ok?: boolean; stockRestored?: boolean }>(
+        'update_order_status_atomic',
+        {
+          p_order_id: order.id,
+          p_order_number: order.orderNumber,
+          p_status: null,
+          p_payment_verification_status: 'refunded',
+        },
+        params.env,
+        12000
+      );
+      if (rpcRes.ok) {
+        stockRestored = Boolean(rpcRes.data?.stockRestored);
+        if (stockRestored) await purgeStorefrontCaches();
+        const refundedOrder: Order = { ...order, paymentVerificationStatus: 'refunded' };
+        await Promise.allSettled([
+          dispatchTransactionalEmail({
+            template: 'payment_refunded',
+            order: refundedOrder,
+            appUrl: params.appOrigin,
+            env: params.env,
+          }),
+          dispatchTransactionalSms({
+            template: 'payment_refunded',
+            order: refundedOrder,
+            appUrl: params.appOrigin,
+            env: params.env,
+          }),
+        ]);
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    status: gatewayStatus || 'unknown',
+    settled,
+    stockRestored,
+    raw: data,
+  };
 }

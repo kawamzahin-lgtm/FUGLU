@@ -1,4 +1,4 @@
-import { SUPABASE_MEDIA_BUCKET, isSupabaseConfigured, supabase } from './supabaseClient';
+import { isSupabaseConfigured, supabase } from './supabaseClient';
 import { isLocalMockModeEnabled } from './supabaseService';
 // TODO: REMOVE BEFORE PRODUCTION
 import { getMockSessionRole } from './mockStore';
@@ -12,12 +12,43 @@ export const ALLOWED_RASTER_IMAGE_TYPES = new Set([
 
 export const MAX_IMAGE_UPLOAD_BYTES = 5 * 1024 * 1024;
 
+export const ALLOWED_VIDEO_TYPES = new Set(['video/mp4', 'video/webm']);
+export const MAX_VIDEO_UPLOAD_BYTES = 15 * 1024 * 1024;
+
 const EXT_BY_MIME: Record<string, string> = {
   'image/png': 'png',
   'image/jpeg': 'jpg',
   'image/jpg': 'jpg',
   'image/webp': 'webp',
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
 };
+
+export function validateVideoUploadFile(file: {
+  type: string;
+  size: number;
+  name?: string;
+}): { ok: boolean; error?: string; extension?: string } {
+  const mime = (file.type || '').trim().toLowerCase();
+  const extFromName = (file.name || '').toLowerCase().endsWith('.webm')
+    ? 'webm'
+    : (file.name || '').toLowerCase().endsWith('.mp4')
+      ? 'mp4'
+      : '';
+  if (!ALLOWED_VIDEO_TYPES.has(mime) && !extFromName) {
+    return {
+      ok: false,
+      error: 'Only MP4 or WebM product videos are supported.',
+    };
+  }
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    return { ok: false, error: 'Selected video file is empty.' };
+  }
+  if (file.size > MAX_VIDEO_UPLOAD_BYTES) {
+    return { ok: false, error: 'Video file must be 15 MB or smaller.' };
+  }
+  return { ok: true, extension: EXT_BY_MIME[mime] || extFromName || 'mp4' };
+}
 
 export function validateMediaUploadFile(file: {
   type: string;
@@ -121,6 +152,59 @@ export async function uploadMediaToStorage(
   };
   if (!res.ok || !payload.url) {
     throw new Error(payload.error || 'Server media upload verification failed.');
+  }
+  return payload.url;
+}
+
+export async function uploadVideoToStorage(
+  file: File,
+  folder: 'products' | 'promos' = 'products'
+): Promise<string> {
+  const validation = validateVideoUploadFile(file);
+  if (!validation.ok) {
+    throw new Error(validation.error || 'Invalid video file.');
+  }
+
+  const useMock =
+    isLocalMockModeEnabled() &&
+    (getMockSessionRole() !== 'none' || !isSupabaseConfigured() || !supabase);
+
+  if (useMock) {
+    return readFileAsDataUrl(file);
+  }
+
+  if (!supabase) {
+    throw new Error('Authentication session is unavailable.');
+  }
+
+  const { data: sessionData } = await supabase.auth.getSession().catch(() => ({
+    data: { session: null },
+  }));
+  const token = sessionData.session?.access_token;
+  if (!token) {
+    throw new Error('Admin authentication token is required to upload video.');
+  }
+
+  const formData = new FormData();
+  formData.append('file', file, sanitizeStorageFilename(file.name, validation.extension));
+  formData.append('folder', folder);
+  formData.append('kind', 'video');
+
+  const res = await fetch('/api/admin/media/upload', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+    body: formData,
+  });
+
+  const payload = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    url?: string;
+    error?: string;
+  };
+  if (!res.ok || !payload.url) {
+    throw new Error(payload.error || 'Server video upload verification failed.');
   }
   return payload.url;
 }
