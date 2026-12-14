@@ -168,3 +168,8 @@ Fuglu Collection runs on a **zero-cost, globally distributed serverless e-commer
   - **Zero Worker Invocation on Static Assets:** Static JS/CSS/image bundles in `dist/` bypass worker invocation entirely (`!/assets/*`).
   - **Smart Edge Caching:** Storefront responses and public assets utilize optimized Cache-Control headers (`public, max-age=30, s-maxage=45, stale-while-revalidate=90`) while authenticated customer, checkout, and admin responses enforce strict `private, no-store` headers.
   - **Rate Limiting:** Cloudflare native rate-limiting binding (`RATE_LIMITER` namespace `1001`, limit 120 / 60s) protects against abuse without paid external dependencies.
+
+- **Cloudflare Build Cache & Deployment Diagnosis:**
+  - Repository scan confirmed only a single root `wrangler.toml` exists with valid non-redundant `run_worker_first = ["/*", "!/assets/*", "!/favicon.ico"]`.
+  - If Cloudflare CI/CD deployment continues reporting redundant route errors (`'/api/*': rule '/*' makes it redundant`), it is caused by Cloudflare's deployment build cache holding an outdated commit layer.
+  - **Remediation:** Trigger a clean redeployment in the Cloudflare Dashboard (Workers & Pages -> Deployments -> Retry deployment / Clear cache and deploy).
